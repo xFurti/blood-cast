@@ -939,6 +939,7 @@ static bool bc_encoder_vpp_blit_dmabuf(BcEncoder *enc, int slot, int dmabuf_fd,
     if (st == VA_STATUS_SUCCESS) st = vaRenderPicture(enc->va_dpy, enc->vpp_ctx, &buf_id, 1);
     if (st == VA_STATUS_SUCCESS) st = vaEndPicture(enc->va_dpy, enc->vpp_ctx);
     vaDestroyBuffer(enc->va_dpy, buf_id);
+    if (st == VA_STATUS_SUCCESS) st = vaSyncSurface(enc->va_dpy, dst_surf);
     if (st != VA_STATUS_SUCCESS) {
         fprintf(stderr, "[blood-cast] VA VPP blit failed: %s\n", vaErrorStr(st));
         return false;
@@ -1505,6 +1506,7 @@ static void on_state_change(int pc, rtcState state, void *ptr) {
         atomic_store(&g_bc.peer_connected, false);
         atomic_store(&g_bc.video_open, false);
         atomic_store(&g_bc.audio_open, false);
+        atomic_store(&g_bc.running, false); // Immediately stop capture/encode/audio when phone disconnects!
     }
 }
 

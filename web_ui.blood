@@ -175,6 +175,7 @@ pub fn index_html() -> str {
     s.push("vid.addEventListener('touchmove',e=>{if(cfg.input_mode==='view')return;e.preventDefault();const t=e.touches[0];const dx=t.clientX-lx,dy=t.clientY-ly;if(Math.abs(dx)>2||Math.abs(dy)>2)moved=true;if(e.touches.length===2){if(Math.abs(dy)>6)sendIn({t:'wheel',dy:dy>0?1:-1,dx:0});}else if(cfg.input_mode==='trackpad'){sendIn({t:'rel',dx:dx*1.6,dy:dy*1.6});}else{const r=vid.getBoundingClientRect();sendIn({t:'abs',x:(t.clientX-r.left)/r.width,y:(t.clientY-r.top)/r.height});}lx=t.clientX;ly=t.clientY;},{passive:false});");
     s.push("vid.addEventListener('touchend',e=>{if(cfg.input_mode==='view')return;if(!moved&&Date.now()-t0<260){const b=twoFinger?2:0;sendIn({t:'btn',b,d:1});setTimeout(()=>sendIn({t:'btn',b,d:0}),35);}},{passive:false});");
     s.push("setInterval(async()=>{if(!pc||pc.connectionState!=='connected')return;if(!cfg.show_stats&&!drawer.classList.contains('open'))return;try{const s=await api('/api/stats');$('st_fps').textContent=s.fps;$('st_mbps').textContent=s.mbps;$('st_enc').textContent=(s.zero_copy?'ZC ':'')+s.encoder.replace('_',' ');if(cfg.show_stats)hud.textContent=s.encoder+(s.zero_copy?' ZC':'')+' · '+s.fps+' fps · '+s.mbps+' Mbps · '+s.encode_ms+'ms';}catch(e){}},1000);");
+    s.push("window.addEventListener('pagehide',()=>{if(pc){try{pc.close();}catch(_){}pc=null;}if(token){try{fetch('/api/webrtc/stop',{method:'POST',headers:hdr(),body:'{}',keepalive:true});}catch(_){}}});");
     s.push("loadInfo();");
     s.push("</script></body></html>");
     s
