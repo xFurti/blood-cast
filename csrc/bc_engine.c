@@ -398,6 +398,8 @@ typedef struct {
     char name[128];
 } WlOutputEntry;
 
+#define BC_NUM_BUFS 3
+
 typedef struct {
     struct wl_display *display;
     struct wl_registry *registry;
@@ -421,27 +423,28 @@ typedef struct {
     bool constraints_done;
     bool session_stopped;
 
-    // DMABUF Zero-Copy buffers (GPU VRAM)
+    // Triple-buffered DMABUF Zero-Copy buffers (GPU VRAM — prevents Hyprland overwriting in-use slot!)
     bool use_dmabuf;
     int drm_fd;
     struct gbm_device *gbm;
-    struct gbm_bo *bo[2];
-    int dmabuf_fd[2];
-    uint32_t dmabuf_stride[2];
-    uint32_t dmabuf_offset[2];
-    uint64_t dmabuf_mod[2];
+    struct gbm_bo *bo[BC_NUM_BUFS];
+    int dmabuf_fd[BC_NUM_BUFS];
+    uint32_t dmabuf_stride[BC_NUM_BUFS];
+    uint32_t dmabuf_offset[BC_NUM_BUFS];
+    uint64_t dmabuf_mod[BC_NUM_BUFS];
 
-    // Double-buffered SHM fallback
-    int shm_fd[2];
-    void *shm_data[2];
+    // Triple-buffered SHM fallback
+    int shm_fd[BC_NUM_BUFS];
+    void *shm_data[BC_NUM_BUFS];
     size_t shm_size;
-    struct wl_shm_pool *shm_pool[2];
-    struct wl_buffer *wl_buf[2];
+    struct wl_shm_pool *shm_pool[BC_NUM_BUFS];
+    struct wl_buffer *wl_buf[BC_NUM_BUFS];
 
     // Async in-flight frame state
     struct ext_image_copy_capture_frame_v1 *pending_frame;
     int capture_idx;
     int encode_idx;
+    atomic_int locked_slot; // slot currently being read by video_loop VPP (-1 if none)
     bool have_frame;
     bool frame_done;
     bool frame_failed;
@@ -578,7 +581,7 @@ static void wl_capture_free_buffers(WlCapture *cap) {
         ext_image_copy_capture_frame_v1_destroy(cap->pending_frame);
         cap->pending_frame = NULL;
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < BC_NUM_BUFS; i++) {
         if (cap->wl_buf[i]) { wl_buffer_destroy(cap->wl_buf[i]); cap->wl_buf[i] = NULL; }
         if (cap->dmabuf_fd[i] >= 0) { close(cap->dmabuf_fd[i]); cap->dmabuf_fd[i] = -1; }
         if (cap->bo[i]) { gbm_bo_destroy(cap->bo[i]); cap->bo[i] = NULL; }
@@ -602,7 +605,7 @@ static bool wl_capture_alloc_dmabuf(WlCapture *cap, const char *drm_node) {
 
     uint32_t fmt = cap->dmabuf_fmt ? cap->dmabuf_fmt : DRM_FORMAT_XRGB8888;
     uint64_t linear_mod = DRM_FORMAT_MOD_LINEAR;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < BC_NUM_BUFS; i++) {
         cap->bo[i] = gbm_bo_create_with_modifiers(cap->gbm, cap->buf_w, cap->buf_h, fmt, &linear_mod, 1);
         if (!cap->bo[i]) {
             cap->bo[i] = gbm_bo_create(cap->gbm, cap->buf_w, cap->buf_h, fmt,
@@ -639,7 +642,7 @@ static bool wl_capture_alloc_shm(WlCapture *cap) {
     size_t stride = (size_t)cap->buf_w * 4;
     size_t sz = stride * (size_t)cap->buf_h;
     cap->shm_size = sz;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < BC_NUM_BUFS; i++) {
         int fd = memfd_create("blood-cast-shm", MFD_CLOEXEC);
         if (fd < 0) { wl_capture_free_buffers(cap); return false; }
         if (ftruncate(fd, (off_t)sz) < 0) { close(fd); wl_capture_free_buffers(cap); return false; }
@@ -676,10 +679,11 @@ static void wl_capture_submit_async(WlCapture *cap) {
 static bool wl_capture_init(WlCapture *cap, const char *target_monitor, bool prefer_dmabuf) {
     memset(cap, 0, sizeof(*cap));
     cap->drm_fd = -1;
-    cap->dmabuf_fd[0] = -1;
-    cap->dmabuf_fd[1] = -1;
-    cap->shm_fd[0] = -1;
-    cap->shm_fd[1] = -1;
+    for (int i = 0; i < BC_NUM_BUFS; i++) {
+        cap->dmabuf_fd[i] = -1;
+        cap->shm_fd[i] = -1;
+    }
+    atomic_store(&cap->locked_slot, -1);
     cap->display = wl_display_connect(NULL);
     if (!cap->display) return false;
     cap->registry = wl_display_get_registry(cap->display);
@@ -783,8 +787,15 @@ static bool wl_capture_poll(WlCapture *cap, int wait_ms, bool *out_new_frame) {
         ext_image_copy_capture_frame_v1_destroy(cap->pending_frame);
         cap->pending_frame = NULL;
         if (!cap->frame_failed) {
-            cap->encode_idx = cap->capture_idx;
-            cap->capture_idx = 1 - cap->capture_idx;
+            int just_finished = cap->capture_idx;
+            cap->encode_idx = just_finished;
+            int locked = atomic_load(&cap->locked_slot);
+            // Pick a triple-buffer slot that is NEITHER just_finished NOR locked by VA-API VPP!
+            int next_slot = (just_finished + 1) % BC_NUM_BUFS;
+            if (next_slot == locked) {
+                next_slot = (just_finished + 2) % BC_NUM_BUFS;
+            }
+            cap->capture_idx = next_slot;
             cap->have_frame = true;
             *out_new_frame = true;
         }
@@ -815,13 +826,13 @@ typedef struct {
     VAConfigID vpp_cfg;
     VAContextID vpp_ctx;
     bool vpp_ok;
-    VASurfaceID dmabuf_surf[2];
-    int dmabuf_fd_cached[2];
+    VASurfaceID dmabuf_surf[BC_NUM_BUFS];
+    int dmabuf_fd_cached[BC_NUM_BUFS];
 } BcEncoder;
 
 static void bc_encoder_vpp_clear_surfs(BcEncoder *enc) {
     if (enc->va_dpy) {
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < BC_NUM_BUFS; i++) {
             if (enc->dmabuf_surf[i] != VA_INVALID_SURFACE && enc->dmabuf_surf[i] != 0) {
                 vaDestroySurfaces(enc->va_dpy, &enc->dmabuf_surf[i], 1);
             }
@@ -847,10 +858,10 @@ static void bc_encoder_close(BcEncoder *enc) {
 }
 
 static void bc_encoder_vpp_init(BcEncoder *enc) {
-    enc->dmabuf_surf[0] = VA_INVALID_SURFACE;
-    enc->dmabuf_surf[1] = VA_INVALID_SURFACE;
-    enc->dmabuf_fd_cached[0] = -1;
-    enc->dmabuf_fd_cached[1] = -1;
+    for (int i = 0; i < BC_NUM_BUFS; i++) {
+        enc->dmabuf_surf[i] = VA_INVALID_SURFACE;
+        enc->dmabuf_fd_cached[i] = -1;
+    }
     enc->vpp_cfg = VA_INVALID_ID;
     enc->vpp_ctx = VA_INVALID_ID;
     enc->vpp_ok = false;
@@ -875,7 +886,7 @@ static void bc_encoder_vpp_init(BcEncoder *enc) {
 static bool bc_encoder_vpp_blit_dmabuf(BcEncoder *enc, int slot, int dmabuf_fd,
                                        int w, int h, uint32_t stride, uint32_t offset,
                                        uint64_t modifier, AVFrame *dst_hw_frame) {
-    if (!enc->vpp_ok || slot < 0 || slot > 1 || dmabuf_fd < 0) return false;
+    if (!enc->vpp_ok || slot < 0 || slot >= BC_NUM_BUFS || dmabuf_fd < 0) return false;
 
     if (enc->dmabuf_surf[slot] == VA_INVALID_SURFACE) {
         VADRMPRIMESurfaceDescriptor desc;
@@ -994,7 +1005,7 @@ static bool bc_encoder_try_open(BcEncoder *enc, const char *codec_name, bool use
         frames_ctx->sw_format = AV_PIX_FMT_NV12;
         frames_ctx->width = dst_w;
         frames_ctx->height = dst_h;
-        frames_ctx->initial_pool_size = 6;
+        frames_ctx->initial_pool_size = 12;
         if (av_hwframe_ctx_init(hw_frames_ref) < 0) {
             av_buffer_unref(&hw_frames_ref);
             bc_encoder_close(enc);
@@ -1336,11 +1347,13 @@ static void *video_loop(void *arg) {
 
         if (is_dmabuf && enc.is_vaapi && enc.vpp_ok) {
             if (swapped_new || !hw_frame_valid) {
+                atomic_store(&cs.cap.locked_slot, d_slot);
                 av_frame_unref(enc.hw_frame);
                 bool blit_ok = (d_fd >= 0) &&
                     (av_hwframe_get_buffer(enc.ctx->hw_frames_ctx, enc.hw_frame, 0) >= 0) &&
                     bc_encoder_vpp_blit_dmabuf(&enc, d_slot, d_fd, cur_w, cur_h,
                                                d_stride, d_offset, d_mod, enc.hw_frame);
+                atomic_store(&cs.cap.locked_slot, -1);
                 if (d_fd >= 0) { close(d_fd); d_fd = -1; }
                 if (!blit_ok) {
                     // Seamless automatic fallback to SHM (clear stale DMABUF state first!)
