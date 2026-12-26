@@ -1,5 +1,12 @@
 namespace blood_cast;
 
+test "pairing PIN matches the numeric input" {
+    assert(valid_pin("00012345"));
+    assert(!valid_pin(""));
+    assert(!valid_pin("123456789"));
+    assert(!valid_pin("12a3"));
+}
+
 test "default config is valid iPhone 13 Pro Max profile" {
     let cfg = default_config();
     assert(cfg.monitor_mode == "virtual");

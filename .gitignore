@@ -3,3 +3,7 @@ blood-cast
 *.a
 *.so
 .blood-cache/
+.env
+.env.*
+*.log
+*.jsonl

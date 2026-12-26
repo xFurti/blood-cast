@@ -4,6 +4,7 @@ pub shareable extern service CastEngine {
     fn bc_input_area(x: f64, y: f64, w: f64, h: f64) = "bc_input_area";
     fn bc_wait_read(fd: i32, ms: i32) -> i32 = "bc_wait_read";
     fn bc_expired() -> i32 = "bc_expired";
+    fn bc_pairing_pin() -> i32 = "bc_pairing_pin";
     fn bc_token(mut out_buf: [u8]) -> i32 = "bc_token";
     fn bc_init() -> i32 = "bc_init";
     fn bc_shutdown() = "bc_shutdown";

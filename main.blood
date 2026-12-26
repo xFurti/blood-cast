@@ -12,7 +12,7 @@ fn print_help() needs { std.sys.Stdio } {
             "  --port <PORT>          HTTP port to listen on (default: 8080)\n"
         ).view_of())?;
         std.sys.Stdio.write_out(std.bytes.of_str(
-            "  --pin <PIN>            Pairing PIN (default: 4829)\n"
+            "  --pin <PIN>            Pairing PIN (default: random six digits)\n"
         ).view_of())?;
         std.sys.Stdio.write_out(std.bytes.of_str(
             "  --no-auth              Disable PIN requirement on LAN\n"
@@ -40,11 +40,20 @@ fn pick_lan_ip() -> str needs { std.sys.Net } {
     "127.0.0.1"
 }
 
+pub fn valid_pin(pin: str) -> bool {
+    if pin.is_empty() || pin.len() > 8u64 { return false; }
+    for i in 0u64..pin.len() {
+        let c = pin.byte(i);
+        if c < 48u8 || c > 57u8 { return false; }
+    }
+    true
+}
+
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks, CastEngine } {
         let args = std.os.args();
         let port: u16 = 8080u16;
-        let pin: str = "4829";
+        let pin: str = "";
         let auth_required: bool = true;
         let encoder_override: Option<str> = .None;
 
@@ -62,7 +71,11 @@ pub fn main() fails { std.sys.IoError } {
                 if p > 0u64 && p <= 65535u64 {
                     port = p.to_u16();
                 }
-            } else if a == "--pin" && i + 1u64 < args.len() {
+            } else if a == "--pin" {
+                if i + 1u64 >= args.len() || !valid_pin(args[i + 1u64]) {
+                    std.sys.Stdio.write_out(std.bytes.of_str("--pin richiede da 1 a 8 cifre.\n").view_of())?;
+                    return;
+                }
                 i = i + 1u64;
                 pin = args[i].clone();
             } else if a == "--encoder" && i + 1u64 < args.len() {
@@ -72,6 +85,14 @@ pub fn main() fails { std.sys.IoError } {
             i = i + 1u64;
         }
 
+        if auth_required && pin.is_empty() {
+            let value = CastEngine.bc_pairing_pin();
+            if value < 0i32 {
+                std.sys.Stdio.write_out(std.bytes.of_str("Impossibile generare il PIN.\n").view_of())?;
+                return;
+            }
+            pin = "${value}";
+        }
         let _ = engine_init();
         defer engine_shutdown();
 

@@ -120,7 +120,7 @@ typedef struct {
     int uinput_fd;
     int wheel_remainder;
     bool hires_wheel;
-    char receiver[384];
+    char receiver[512];
     double receiver_at;
     uint64_t superseded, repeated;
     int stream_width, stream_height, refresh_mhz;
@@ -1733,7 +1733,7 @@ int32_t bc_inject_input(const char *event_json) {
 // Only retain numeric receiver metrics. Never embed raw channel data in JSON.
 static void receiver_report(const char *json) {
     static const char *fields[] = {"fps", "buffer_ms", "decode_ms", "rtt_ms",
-        "decoded", "dropped", "lost", "nack", "pli"};
+        "decoded", "dropped", "lost", "nack", "pli", "jitter_ms", "buffer_target_ms", "buffer_min_ms"};
     char tmp[sizeof(g_bc.receiver)] = "{";
     size_t used = 1;
     for (size_t i = 0; i < sizeof(fields)/sizeof(*fields); ++i) {
@@ -2129,6 +2129,14 @@ int32_t bc_get_stats(uint8_t *out_buf, size_t out_cap) {
     pthread_mutex_unlock(&g_bc.lock);
     if (n < 0 || (size_t)n >= out_cap) return -1;
     return (int32_t)n;
+}
+
+int32_t bc_pairing_pin(void) {
+    uint32_t value;
+    do {
+        if (getrandom(&value, sizeof(value), 0) != sizeof(value)) return -1;
+    } while (value >= UINT32_MAX - UINT32_MAX % 900000U);
+    return 100000 + (int32_t)(value % 900000U);
 }
 
 int32_t bc_token(uint8_t *out, size_t size) {

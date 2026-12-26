@@ -57,6 +57,10 @@ int main(void) {
     assert(offered_pt(sdp, "H264") == 102 && offered_pt(sdp, "H265") == 119);
     assert(offered_pt(sdp, "opus") < 0);
 
+    int pin = bc_pairing_pin();
+    assert(pin >= 100000 && pin <= 999999);
+    receiver_report("{\"jitter_ms\":3,\"buffer_target_ms\":19,\"buffer_min_ms\":null}");
+    assert(strcmp(g_bc.receiver, "{\"jitter_ms\":3.00,\"buffer_target_ms\":19.00}") == 0);
     receiver_report("{\"fps\":118.97,\"lost\":0,\"rtt_ms\":null,\"dropped\":-nan}");
     assert(strcmp(g_bc.receiver, "{\"fps\":118.97,\"lost\":0.00}") == 0);
     check_wheel();

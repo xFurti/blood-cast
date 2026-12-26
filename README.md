@@ -19,7 +19,7 @@ From the project directory, build and start the host.
 
 ```sh
 blood check && blood test && blood build blood_cast.main -o ./blood-cast
-./blood-cast --port 8080 --pin "$(shuf -i 100000-999999 -n 1)"
+./blood-cast --port 8080
 ```
 
 1. Connect the phone to the same trusted Wi-Fi network. Open the LAN URL printed in the terminal.
@@ -36,7 +36,7 @@ The interface is in Italian. The previews below show the pairing screen and cont
 </p>
 
 > [!IMPORTANT]
-> The listener binds to all IPv4 interfaces. Pairing and signaling use plain HTTP. Use a trusted private network, choose a fresh PIN and keep the service off the public internet. The default PIN is fixed. The browser stores its pairing token locally and will need a new PIN entry when the host restarts.
+> The listener binds to all IPv4 interfaces. Pairing and signaling use plain HTTP. Use a trusted private network and keep the service off the public internet. By default the host generates a random six-digit PIN at each start. The browser stores its pairing token locally and will need a new PIN entry when the host restarts.
 
 ## Display profiles
 
@@ -70,6 +70,7 @@ For a repeatable comparison, scroll the same page for 30 seconds in each preset.
 | `queue_mean_ms`, `vpp_mean_ms` | Mean wait before conversion and mean conversion cost for fresh frames in the last sender window. |
 | `work_p95_ms` | 95th percentile of conversion start through the send call for fresh frames. A window without fresh frames reports zero. |
 | `queue_ms`, `vpp_ms`, `encode_ms`, `send_ms` | Latest individual stage samples. Sending includes RTP timestamp setup and the libdatachannel call. |
+| `receiver.jitter_ms`, `buffer_target_ms`, `buffer_min_ms` | RTP interarrival jitter and interval averages of target and minimum buffer delay. Unsupported fields are omitted. |
 | `receiver.fps`, `buffer_ms`, `decode_ms` | Decoded FPS and mean jitter-buffer and decode times from interval deltas in [WebRTC stats](https://www.w3.org/TR/webrtc-stats/). |
 | `receiver.dropped`, `lost`, `nack`, `pli` | Cumulative browser counters. Compare changes within the same connection. |
 | `receiver.rtt_ms` | Round trip on the input channel, including scheduling and queueing. |
@@ -102,7 +103,7 @@ flowchart LR
 | Option | Behavior |
 |---|---|
 | `--port PORT` | HTTP port, default 8080 |
-| `--pin PIN` | Pairing code. Use up to eight digits for the mobile UI. |
+| `--pin PIN` | Override the random PIN with 1–8 digits. |
 | `--encoder MODE` | Startup override, one of `auto`, `vaapi`, `nvenc`, `x264` |
 | `--no-auth` | Disable pairing for isolated testing only |
 | `--help` | Print available arguments |
@@ -123,4 +124,4 @@ For additional native checks, run `sh tests/media.sh`. These exercise pacing ari
 
 ## License
 
-MIT
+[MIT](LICENSE). Generated Wayland protocol files retain their respective license notices.
