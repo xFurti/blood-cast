@@ -30,7 +30,8 @@ int32_t bc_session_configure(
     int32_t damage_only,
     int32_t audio_enabled,
     int32_t audio_bitrate_kbps,
-    int32_t input_mode
+    int32_t input_mode,
+    int32_t zero_copy
 );
 
 // Handle WebRTC SDP offer from browser; gathers LAN ICE candidates and writes JSON answer into out_buf

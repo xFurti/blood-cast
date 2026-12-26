@@ -17,6 +17,7 @@
 #include <sys/prctl.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <linux/dma-buf.h>
 #include <linux/uinput.h>
 
 #include <wayland-client.h>
@@ -78,6 +79,7 @@ typedef struct {
     int32_t audio_enabled;
     int32_t audio_bitrate_kbps;
     int32_t input_mode;   // 0=touch, 1=trackpad, 2=view_only
+    int32_t zero_copy;    // 1=DMABUF zero-copy, 0=SHM
 } BcConfig;
 
 typedef struct {
@@ -946,11 +948,19 @@ static bool bc_encoder_vpp_blit_dmabuf(BcEncoder *enc, int slot, int dmabuf_fd,
         fprintf(stderr, "[blood-cast] vaCreateBuffer(VPP) failed: %s\n", vaErrorStr(bst));
         return false;
     }
+    // Flush/invalidate Intel i915 DMABUF cache coherency before GPU VPP read
+    struct dma_buf_sync sync_start = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+    (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
+    vaSyncSurface(enc->va_dpy, enc->dmabuf_surf[slot]);
+
     VAStatus st = vaBeginPicture(enc->va_dpy, enc->vpp_ctx, dst_surf);
     if (st == VA_STATUS_SUCCESS) st = vaRenderPicture(enc->va_dpy, enc->vpp_ctx, &buf_id, 1);
     if (st == VA_STATUS_SUCCESS) st = vaEndPicture(enc->va_dpy, enc->vpp_ctx);
     vaDestroyBuffer(enc->va_dpy, buf_id);
     if (st == VA_STATUS_SUCCESS) st = vaSyncSurface(enc->va_dpy, dst_surf);
+
+    struct dma_buf_sync sync_end = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
+    (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
     if (st != VA_STATUS_SUCCESS) {
         fprintf(stderr, "[blood-cast] VA VPP blit failed: %s\n", vaErrorStr(st));
         return false;
@@ -1214,7 +1224,7 @@ static void *video_loop(void *arg) {
 
     pthread_mutex_lock(&g_bc.lock);
     snprintf(cs.target_monitor, sizeof(cs.target_monitor), "%s", g_bc.cfg.monitor_name);
-    cs.prefer_dmabuf = (g_bc.cfg.encoder_mode == 0 || g_bc.cfg.encoder_mode == 1);
+    cs.prefer_dmabuf = (g_bc.cfg.zero_copy != 0) && (g_bc.cfg.encoder_mode == 0 || g_bc.cfg.encoder_mode == 1);
     pthread_mutex_unlock(&g_bc.lock);
     atomic_store(&cs.cap_running, true);
     atomic_store(&cs.cap_restart, false);
@@ -1251,7 +1261,7 @@ static void *video_loop(void *arg) {
 
         if (dirty) {
             snprintf(cs.target_monitor, sizeof(cs.target_monitor), "%s", cfg.monitor_name);
-            cs.prefer_dmabuf = (cfg.encoder_mode == 0 || cfg.encoder_mode == 1);
+            cs.prefer_dmabuf = (cfg.zero_copy != 0) && (cfg.encoder_mode == 0 || cfg.encoder_mode == 1);
             atomic_store(&cs.force_shm, false);
             atomic_store(&cs.cap_restart, true);
             if (enc_ok) { bc_encoder_close(&enc); enc_ok = false; }
@@ -1587,8 +1597,9 @@ int32_t bc_init(void) {
     g_bc.cfg.fps = 60;
     g_bc.cfg.bitrate_kbps = 12000;
     g_bc.cfg.damage_only = 1;
-    g_bc.cfg.audio_enabled = 1;
+    g_bc.cfg.audio_enabled = 0;
     g_bc.cfg.audio_bitrate_kbps = 128;
+    g_bc.cfg.zero_copy = 1;
     rtcInitLogger(RTC_LOG_WARNING, NULL);
     g_bc.initialized = true;
     return 0;
@@ -1612,7 +1623,8 @@ int32_t bc_session_configure(
     int32_t damage_only,
     int32_t audio_enabled,
     int32_t audio_bitrate_kbps,
-    int32_t input_mode
+    int32_t input_mode,
+    int32_t zero_copy
 ) {
     if (!g_bc.initialized) bc_init();
     pthread_mutex_lock(&g_bc.lock);
@@ -1629,6 +1641,7 @@ int32_t bc_session_configure(
     g_bc.cfg.audio_enabled = audio_enabled;
     g_bc.cfg.audio_bitrate_kbps = audio_bitrate_kbps > 0 ? audio_bitrate_kbps : 128;
     g_bc.cfg.input_mode = input_mode;
+    g_bc.cfg.zero_copy = zero_copy;
     atomic_store(&g_bc.config_dirty, true);
     pthread_mutex_unlock(&g_bc.lock);
     return 0;

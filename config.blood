@@ -38,6 +38,8 @@ pub struct StreamConfig {
     pub show_stats: bool = false
     /// Automatically remove virtual monitor when iPhone disconnects
     pub auto_remove_monitor: bool = true
+    /// Use GPU DMABUF zero-copy capture (Intel VA-API VPP); disable for SHM fallback
+    pub zero_copy: bool = true
 }
 
 pub fn default_config() -> StreamConfig {
@@ -112,6 +114,7 @@ pub fn sanitize_config(cfg: StreamConfig) -> StreamConfig {
         input_mode: input_mode,
         show_stats: cfg.show_stats,
         auto_remove_monitor: cfg.auto_remove_monitor,
+        zero_copy: cfg.zero_copy,
     }
 }
 

@@ -16,6 +16,7 @@ pub shareable extern service CastEngine {
         audio_enabled: i32,
         audio_bitrate_kbps: i32,
         input_mode: i32,
+        zero_copy: i32,
     ) -> i32 = "bc_session_configure";
     fn bc_webrtc_offer(offer_sdp: std.ffi.CStr, mut out_buf: [u8]) -> i32 = "bc_webrtc_offer";
     fn bc_session_stop() = "bc_session_stop";
@@ -62,6 +63,7 @@ pub fn engine_configure(cfg: StreamConfig) -> i32 needs { CastEngine } {
             if cfg.audio_enabled { 1i32 } else { 0i32 },
             cfg.audio_bitrate_kbps.to_i32(),
             input_mode_code(cfg.input_mode),
+            if cfg.zero_copy { 1i32 } else { 0i32 },
         )
     }
 }
