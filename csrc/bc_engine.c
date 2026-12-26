@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <poll.h>
+#include <sys/prctl.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <linux/uinput.h>
@@ -1190,7 +1191,7 @@ static void *video_loop(void *arg) {
     uint64_t idle_ticks = 0;
     uint8_t *local_bgra = NULL;
     size_t local_cap = 0;
-    double last_send_t = 0.0;
+    prctl(PR_SET_TIMERSLACK, 50000L, 0, 0, 0); // 50us timer precision for rock-solid 60/120 FPS
     struct timespec next_tick;
     clock_gettime(CLOCK_MONOTONIC, &next_tick);
 
@@ -1219,9 +1220,8 @@ static void *video_loop(void *arg) {
 
         int target_fps = cfg.fps > 0 ? cfg.fps : 60;
         long step_ns = 1000000000L / (long)target_fps;
-        double min_interval = 1.0 / (double)target_fps;
 
-        // Advance absolute monotonic deadline so encode time (4ms) is NOT added on top of 16.67ms!
+        // Advance phase-locked monotonic deadline (only resync if >2 frames behind!)
         next_tick.tv_nsec += step_ns;
         while (next_tick.tv_nsec >= 1000000000L) {
             next_tick.tv_sec += 1;
@@ -1229,8 +1229,9 @@ static void *video_loop(void *arg) {
         }
         struct timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
-        if (now_ts.tv_sec > next_tick.tv_sec ||
-            (now_ts.tv_sec == next_tick.tv_sec && now_ts.tv_nsec > next_tick.tv_nsec)) {
+        int64_t drift_ns = ((int64_t)now_ts.tv_sec - (int64_t)next_tick.tv_sec) * 1000000000LL +
+                           ((int64_t)now_ts.tv_nsec - (int64_t)next_tick.tv_nsec);
+        if (drift_ns > (int64_t)step_ns * 2) {
             next_tick = now_ts;
         }
 
@@ -1243,7 +1244,7 @@ static void *video_loop(void *arg) {
         bool swapped_new = false;
 
         pthread_mutex_lock(&cs.frame_lock);
-        if (cs.latest_seq == last_encoded_seq) {
+        if (cs.latest_seq == last_encoded_seq && drift_ns < 0) {
             pthread_cond_timedwait(&cs.frame_cond, &cs.frame_lock, &next_tick);
         }
         cur_w = cs.latest_w;
@@ -1272,11 +1273,6 @@ static void *video_loop(void *arg) {
 
         if (cur_w == 0 || cur_h == 0) {
             continue;
-        }
-
-        double now_t = now_sec();
-        if (last_send_t > 0.0 && (now_t - last_send_t) < min_interval * 0.85) {
-            sleep_ms((int)((min_interval * 0.85 - (now_t - last_send_t)) * 1000.0));
         }
 
         if (!enc_ok || enc.src_w != cur_w || enc.src_h != cur_h) {
@@ -1377,11 +1373,10 @@ static void *video_loop(void *arg) {
                 av_packet_unref(enc.pkt);
             }
         }
-        last_send_t = now_sec();
+        double now = now_sec();
         uint64_t t2 = now_us();
         atomic_store(&g_bc.last_encode_us, t2 - t1);
 
-        double now = last_send_t;
         double dt_win = now - g_bc.stats_window_start;
         if (dt_win >= 1.0) {
             g_bc.measured_fps = (double)g_bc.stats_window_frames / dt_win;
