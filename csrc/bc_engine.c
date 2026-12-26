@@ -705,8 +705,28 @@ static bool wl_capture_init(WlCapture *cap, const char *target_monitor, bool pre
         cap->capture_mgr, cap->source, EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
     ext_image_copy_capture_session_v1_add_listener(cap->session, &g_session_listener, cap);
 
-    while (!cap->constraints_done && !cap->session_stopped) {
-        if (wl_display_dispatch(cap->display) < 0) return false;
+    double init_deadline = now_sec() + 1.0;
+    while (!cap->constraints_done && !cap->session_stopped && atomic_load(&g_bc.running)) {
+        while (wl_display_prepare_read(cap->display) != 0) {
+            wl_display_dispatch_pending(cap->display);
+            if (cap->constraints_done || cap->session_stopped) break;
+        }
+        if (cap->constraints_done || cap->session_stopped) break;
+        wl_display_flush(cap->display);
+        double rem = init_deadline - now_sec();
+        if (rem <= 0.0) {
+            wl_display_cancel_read(cap->display);
+            return false;
+        }
+        struct pollfd pfd = { .fd = wl_display_get_fd(cap->display), .events = POLLIN };
+        int pr = poll(&pfd, 1, 100);
+        if (pr > 0) {
+            if (wl_display_read_events(cap->display) < 0) return false;
+            wl_display_dispatch_pending(cap->display);
+        } else {
+            wl_display_cancel_read(cap->display);
+            if (pr < 0 && errno != EINTR) return false;
+        }
     }
     if (cap->session_stopped || cap->buf_w == 0 || cap->buf_h == 0) return false;
     bool ok = false;
@@ -857,11 +877,7 @@ static bool bc_encoder_vpp_blit_dmabuf(BcEncoder *enc, int slot, int dmabuf_fd,
                                        uint64_t modifier, AVFrame *dst_hw_frame) {
     if (!enc->vpp_ok || slot < 0 || slot > 1 || dmabuf_fd < 0) return false;
 
-    if (enc->dmabuf_fd_cached[slot] != dmabuf_fd || enc->dmabuf_surf[slot] == VA_INVALID_SURFACE) {
-        if (enc->dmabuf_surf[slot] != VA_INVALID_SURFACE && enc->dmabuf_surf[slot] != 0) {
-            vaDestroySurfaces(enc->va_dpy, &enc->dmabuf_surf[slot], 1);
-            enc->dmabuf_surf[slot] = VA_INVALID_SURFACE;
-        }
+    if (enc->dmabuf_surf[slot] == VA_INVALID_SURFACE) {
         VADRMPRIMESurfaceDescriptor desc;
         memset(&desc, 0, sizeof(desc));
         desc.fourcc = VA_FOURCC_BGRX;
@@ -993,6 +1009,7 @@ static bool bc_encoder_try_open(BcEncoder *enc, const char *codec_name, bool use
         }
         av_opt_set(enc->ctx->priv_data, "rc_mode", "VBR", 0);
         av_opt_set(enc->ctx->priv_data, "async_depth", "1", 0);
+        av_opt_set(enc->ctx->priv_data, "compression_level", "7", 0); // Fastest Intel VA-API preset for 120 FPS!
     } else if (strstr(codec_name, "nvenc") != NULL) {
         enc->ctx->pix_fmt = AV_PIX_FMT_NV12;
         av_opt_set(enc->ctx->priv_data, "preset", "p1", 0);
@@ -1097,6 +1114,12 @@ static void *capture_thread_fn(void *arg) {
 
     while (atomic_load(&cs->cap_running) && atomic_load(&g_bc.running)) {
         if (atomic_exchange(&cs->cap_restart, false) && cap_ok) {
+            pthread_mutex_lock(&cs->frame_lock);
+            cs->latest_is_dmabuf = false;
+            cs->latest_dmabuf_fd = -1;
+            cs->latest_w = 0;
+            cs->latest_h = 0;
+            pthread_mutex_unlock(&cs->frame_lock);
             wl_capture_close(&cs->cap);
             cap_ok = false;
             sleep_ms(60);
@@ -1112,6 +1135,12 @@ static void *capture_thread_fn(void *arg) {
 
         bool got_new = false;
         if (!wl_capture_poll(&cs->cap, 50, &got_new)) {
+            pthread_mutex_lock(&cs->frame_lock);
+            cs->latest_is_dmabuf = false;
+            cs->latest_dmabuf_fd = -1;
+            cs->latest_w = 0;
+            cs->latest_h = 0;
+            pthread_mutex_unlock(&cs->frame_lock);
             wl_capture_close(&cs->cap);
             cap_ok = false;
             sleep_ms(60);
@@ -1252,14 +1281,14 @@ static void *video_loop(void *arg) {
         cur_seq = cs.latest_seq;
         is_dmabuf = cs.latest_is_dmabuf;
         if (cur_seq != last_encoded_seq && cur_w > 0 && cur_h > 0) {
-            if (is_dmabuf) {
+            if (is_dmabuf && cs.latest_dmabuf_fd >= 0) {
                 d_slot = cs.latest_slot;
-                d_fd = cs.latest_dmabuf_fd;
+                d_fd = dup(cs.latest_dmabuf_fd); // safe dup'd fd cannot be closed mid-import!
                 d_stride = cs.latest_stride;
                 d_offset = cs.latest_offset;
                 d_mod = cs.latest_mod;
-                swapped_new = true;
-            } else if (cs.latest_bgra) {
+                swapped_new = (d_fd >= 0);
+            } else if (!is_dmabuf && cs.latest_bgra) {
                 uint8_t *tmp_ptr = local_bgra;
                 size_t tmp_cap = local_cap;
                 local_bgra = cs.latest_bgra;
@@ -1272,6 +1301,7 @@ static void *video_loop(void *arg) {
         pthread_mutex_unlock(&cs.frame_lock);
 
         if (cur_w == 0 || cur_h == 0) {
+            if (d_fd >= 0) close(d_fd);
             continue;
         }
 
@@ -1279,6 +1309,7 @@ static void *video_loop(void *arg) {
             if (enc_ok) { bc_encoder_close(&enc); enc_ok = false; }
             enc_ok = bc_encoder_open(&enc, cur_w, cur_h, &cfg);
             if (!enc_ok) {
+                if (d_fd >= 0) close(d_fd);
                 sleep_ms(120);
                 continue;
             }
@@ -1289,6 +1320,7 @@ static void *video_loop(void *arg) {
 
         bool need_kf = atomic_exchange(&g_bc.force_keyframe, false);
         if (!swapped_new && !need_kf) {
+            if (d_fd >= 0) close(d_fd);
             idle_ticks++;
             if (cfg.damage_only && idle_ticks > (uint64_t)target_fps && (idle_ticks % 2 != 0)) {
                 atomic_fetch_add(&g_bc.frames_skipped, 1);
@@ -1304,12 +1336,16 @@ static void *video_loop(void *arg) {
         if (is_dmabuf && enc.is_vaapi && enc.vpp_ok) {
             if (swapped_new || !hw_frame_valid) {
                 av_frame_unref(enc.hw_frame);
-                if (av_hwframe_get_buffer(enc.ctx->hw_frames_ctx, enc.hw_frame, 0) < 0 ||
-                    !bc_encoder_vpp_blit_dmabuf(&enc, d_slot, d_fd, cur_w, cur_h,
-                                                d_stride, d_offset, d_mod, enc.hw_frame)) {
+                bool blit_ok = (d_fd >= 0) &&
+                    (av_hwframe_get_buffer(enc.ctx->hw_frames_ctx, enc.hw_frame, 0) >= 0) &&
+                    bc_encoder_vpp_blit_dmabuf(&enc, d_slot, d_fd, cur_w, cur_h,
+                                               d_stride, d_offset, d_mod, enc.hw_frame);
+                if (d_fd >= 0) { close(d_fd); d_fd = -1; }
+                if (!blit_ok) {
                     // Seamless automatic fallback to SHM (clear stale DMABUF state first!)
                     pthread_mutex_lock(&cs.frame_lock);
                     cs.latest_is_dmabuf = false;
+                    cs.latest_dmabuf_fd = -1;
                     cs.latest_w = 0;
                     cs.latest_h = 0;
                     pthread_mutex_unlock(&cs.frame_lock);
@@ -1324,9 +1360,13 @@ static void *video_loop(void *arg) {
                 hw_frame_valid = true;
                 last_encoded_seq = cur_seq;
                 atomic_store(&g_bc.zero_copy_active, true);
+            } else if (d_fd >= 0) {
+                close(d_fd);
+                d_fd = -1;
             }
             to_encode = enc.hw_frame;
         } else {
+            if (d_fd >= 0) { close(d_fd); d_fd = -1; }
             if (is_dmabuf) {
                 // Encoder is not VA-API (e.g. NVENC/x264) -> switch capture to SHM
                 atomic_store(&cs.force_shm, true);
