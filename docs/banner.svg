@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360">
+<title>BloodCast · A wireless second display for Hyprland</title>
+<defs>
+ <linearGradient id="back" x2="1" y2=".35"><stop stop-color="#0b0913"/><stop offset="1" stop-color="#2e0d21"/></linearGradient>
+ <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.1" fill="#ffb5a7" opacity=".16"/></pattern>
+</defs>
+<rect width="1200" height="360" rx="24" fill="url(#back)"/>
+<rect x="615" y="12" width="565" height="336" fill="url(#dots)"/>
+<g font-family="DejaVu Sans, sans-serif">
+ <text x="68" y="83" font-size="16" font-weight="bold" letter-spacing="3.5" fill="#ff8091">HYPRLAND   /   WEBRTC</text>
+ <text x="62" y="179" fill="#fff7fa" font-size="88" letter-spacing="-5" font-weight="bold">Blood<tspan fill="#ff526d">Cast</tspan></text>
+ <text x="68" y="237" fill="#ebdfe9" font-size="27">A wireless second display for Linux</text>
+ <text x="69" y="290" font-size="18" fill="#bb9eaf">Built with Blood   ·   Wayland   ·   VA-API</text>
+</g>
+<g transform="translate(610 37) scale(1.62)" fill="none">
+<defs><linearGradient id='sky' x2='1' y2='1'><stop stop-color='#30122e'/><stop offset='.55' stop-color='#a4164a'/><stop offset='1' stop-color='#ff785a'/></linearGradient><linearGradient id='edge'><stop stop-color='#ff8b89'/><stop offset='1' stop-color='#682c53'/></linearGradient></defs>
+<path d='M128 128v22l-30 6h101l-30-6v-22' fill='#302331' stroke='#6e455a'/>
+<rect x='32' y='7' width='233' height='131' rx='13' fill='#100f17' stroke='url(#edge)' stroke-width='2'/>
+<rect x='39' y='14' width='219' height='117' rx='7' fill='url(#sky)'/>
+<circle cx='196' cy='58' r='25' fill='#ffb689'/>
+<path d='M39 98Q81 107 143 70T258 84V131H39' fill='#e93455'/>
+<path d='M39 79Q113 117 178 87T258 93V131H39' fill='#861044'/>
+<path d='M39 98Q95 76 157 108T258 103V131H39' fill='#340f31'/>
+<rect x='182' y='99' width='141' height='69' rx='14' fill='#0b0912' stroke='#ff99a7' stroke-width='2'/>
+<rect x='187' y='104' width='131' height='59' rx='10' fill='url(#sky)'/>
+<path d='M187 134Q226 162 271 131T318 130V153Q318 163 308 163H197Q187 163 187 153' fill='#4e1137'/>
+<path d='M187 141Q222 116 262 142T318 142' stroke='#ff9690' stroke-width='1.5'/>
+<path d='M233 159h40' stroke='white' stroke-width='2' stroke-linecap='round'/>
+<path d='M278 60q17 0 17 17M278 49q28 0 28 28M278 71q6 0 6 6' stroke='#ff6c7f' stroke-width='3' stroke-linecap='round'/>
+</g>
+</svg>

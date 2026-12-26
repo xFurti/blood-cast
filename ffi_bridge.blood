@@ -1,6 +1,10 @@
 namespace blood_cast;
 
 pub shareable extern service CastEngine {
+    fn bc_input_area(x: f64, y: f64, w: f64, h: f64) = "bc_input_area";
+    fn bc_wait_read(fd: i32, ms: i32) -> i32 = "bc_wait_read";
+    fn bc_expired() -> i32 = "bc_expired";
+    fn bc_token(mut out_buf: [u8]) -> i32 = "bc_token";
     fn bc_init() -> i32 = "bc_init";
     fn bc_shutdown() = "bc_shutdown";
     fn bc_detect_encoders(mut out_buf: [u8]) -> i32 = "bc_detect_encoders";
@@ -116,4 +120,10 @@ pub fn engine_get_stats() -> str needs { CastEngine } {
 
 pub fn engine_is_connected() -> bool needs { CastEngine } {
     CastEngine.bc_is_connected() != 0i32
+}
+
+pub fn session_secret() -> Option<str> needs { CastEngine } {
+    let buf = Vec.filled<u8>(32u64, 0u8);
+    if CastEngine.bc_token(mut buf.items.slice_mut(0u64, 32u64)) != 32i32 { return .None; }
+    try { .Some(std.text.from_utf8_slice(buf.view_of())?) } catch { _ => .None }
 }

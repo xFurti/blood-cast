@@ -92,14 +92,15 @@ pub fn main() fails { std.sys.IoError } {
         let banner = "\n========================================\n  BloodCast — Secondo Schermo Hyprland\n========================================\n  Apri su iPhone Safari:\n    http://${lan_ip}:${port}\n  (Condividi -> Aggiungi a Home per PWA fullscreen)\n\n  ${auth_line}\n  Encoder rilevati: ${encoders}\n  Monitor virtuale: ${cfg.monitor_name} (${cfg.width}x${cfg.height}@${cfg.fps}, ${cfg.position})\n========================================\n\n";
         std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())?;
 
+        let .Some(secret) = session_secret() else { return };
         let state = ServerState {
             cfg: cfg,
             pin: pin,
             auth_required: auth_required,
-            session_token: "bc-tok-${pin}-live",
+            session_token: secret,
             virtual_monitor_active: false,
         };
 
-        serve_http(port, mut state)?;
+        serve_http(port, move state)?;
     }
 }

@@ -88,12 +88,25 @@ pub fn apply_virtual_monitor(cfg: StreamConfig) -> bool needs { std.sys.Env, std
     if cfg.monitor_mode != "virtual" {
         return true;
     }
-    let monitors = list_monitors_json();
-    let needle = "\"name\": \"${cfg.monitor_name}\"";
-    let needle_compact = "\"name\":\"${cfg.monitor_name}\"";
-    if !monitors.contains(needle) && !monitors.contains(needle_compact) {
-        let _ = hypr_ipc("output create headless ${cfg.monitor_name}");
+    if !valid_output_name(cfg.monitor_name) { return false; }
+    let outputs = try { std.json.decode<Vec<OutputInfo>>(list_monitors_json())? } catch { _ => return false };
+    let exists = false;
+    for m in outputs {
+        if m.name == cfg.monitor_name {
+            if !m.make.is_empty() || !m.model.is_empty() { return false; }
+            exists = true;
+        }
     }
+    if !exists {
+        let .Some(reply) = hypr_ipc("output create headless ${cfg.monitor_name}") else { return false };
+        if reply.trim() != "ok" && !monitor_exists(cfg.monitor_name) { return false; }
+    }
+    let applied = apply_rule(cfg);
+    if !applied && !exists { let _ = remove_virtual_monitor(cfg.monitor_name); }
+    applied
+}
+
+fn apply_rule(cfg: StreamConfig) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
     let lua_rule = format_monitor_rule(cfg);
     match hypr_ipc("eval ${lua_rule}") {
         .Some(resp) => {
@@ -111,8 +124,10 @@ pub fn apply_virtual_monitor(cfg: StreamConfig) -> bool needs { std.sys.Env, std
                 "auto-right"
             };
             let scale_str = format_scale(cfg.scale);
-            let _ = hypr_ipc("keyword monitor ${cfg.monitor_name},${cfg.width}x${cfg.height}@${cfg.fps},${pos_token},${scale_str}");
-            true
+            match hypr_ipc("keyword monitor ${cfg.monitor_name},${cfg.width}x${cfg.height}@${cfg.fps},${pos_token},${scale_str}") {
+                .Some(reply) => reply.trim() == "ok",
+                .None => false,
+            }
         }
         .None => false,
     }
@@ -120,11 +135,79 @@ pub fn apply_virtual_monitor(cfg: StreamConfig) -> bool needs { std.sys.Env, std
 
 /// Removes the virtual headless monitor cleanly.
 pub fn remove_virtual_monitor(name: str) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
-    if name.trim().is_empty() {
+    if !valid_output_name(name) {
         return false;
     }
     match hypr_ipc("output remove ${name}") {
-        .Some(_) => true,
+        .Some(reply) => reply.trim() == "ok",
         .None => false,
     }
+}
+
+pub fn monitor_exists(name: str) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    input_area(list_monitors_json(), name).is_some()
+}
+
+@derive(std.Json)
+struct OutputInfo {
+    pub name: str
+    pub make: str = ""
+    pub model: str = ""
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+    pub scale: f64
+    pub transform: u64 = 0u64
+    pub disabled: bool = false
+}
+
+pub struct InputArea {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+// Hyprland maps an unbound absolute pointer onto the union's bounding box.
+// Use pixel centres so the 16-bit axes cannot round onto a neighbouring output.
+pub fn input_area(json: str, target: str) -> Option<InputArea> {
+    let outputs = try { std.json.decode<Vec<OutputInfo>>(json)? } catch { _ => return .None };
+    let left = 1.0e9;
+    let top = 1.0e9;
+    let right = -1.0e9;
+    let bottom = -1.0e9;
+    let tx = 0.0;
+    let ty = 0.0;
+    let tw = 0.0;
+    let th = 0.0;
+    for m in outputs {
+        if m.disabled || m.scale <= 0.0 || m.width <= 0 || m.height <= 0 { continue; }
+        let rotated = m.transform % 2u64 == 1u64;
+        let x = m.x.to_f64();
+        let y = m.y.to_f64();
+        let w = ((if rotated { m.height } else { m.width }).to_f64() / m.scale + 0.5).to_i64().to_f64();
+        let h = ((if rotated { m.width } else { m.height }).to_f64() / m.scale + 0.5).to_i64().to_f64();
+        if x < left { left = x; }
+        if y < top { top = y; }
+        if x+w > right { right = x+w; }
+        if y+h > bottom { bottom = y+h; }
+        if m.name == target { tx = x; ty = y; tw = w; th = h; }
+    }
+    if tw < 1.0 || th < 1.0 { return .None; }
+    .Some(InputArea {
+        x: (tx-left+0.5)/(right-left),
+        y: (ty-top+0.5)/(bottom-top),
+        w: (tw-1.0)/(right-left),
+        h: (th-1.0)/(bottom-top),
+    })
+}
+
+pub fn refresh_input(name: str) -> bool needs { CastEngine, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let .Some(a) = input_area(list_monitors_json(), name) else {
+        CastEngine.bc_input_area(0.0, 0.0, 0.0, 0.0);
+        return false;
+    };
+    CastEngine.bc_input_area(a.x, a.y, a.w, a.h);
+    true
 }

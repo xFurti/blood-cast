@@ -72,3 +72,44 @@ test "ffi encoder detection reports valid json" {
         engine_shutdown();
     }
 }
+
+test "fragmented HTTP framing must be complete and unambiguous" {
+    let h = "POST /api/config HTTP/1.1\r\nX-BLOODCAST-TOKEN: abc\r\ncOntEnt-LeNgTh: 2";
+    let .Some(req) = parse_http_request("${h}\r\n\r\n{}") else { assert(false); return };
+    assert(req.token == "abc");
+    assert(parse_http_request("${h}\r\n\r\n{").is_none());
+    assert(parse_http_request("${h}\r\n\r\n{}!").is_none());
+    assert(parse_http_request("${h}\r\nContent-Length: 2\r\n\r\n{}").is_none());
+    assert(parse_http_request("${h}\r\nTransfer-Encoding: chunked\r\n\r\n{}").is_none());
+    assert(parse_http_request("POST / HTTP/1.1\r\nContent-Length: invalid\r\n\r\n").is_none());
+}
+
+test "touch lies inside the virtual output for all four placements" {
+    let pc = "{\"name\":\"eDP-2\",\"x\":0,\"y\":0,\"width\":2560,\"height\":1600,\"scale\":1.6,\"activeWorkspace\":{\"name\":\"1\"}}";
+    for side in 0u64..4u64 {
+        let x: i64 = if side == 0u64 { -1852 } else if side == 1u64 { 1600 } else { 0 };
+        let y: i64 = if side == 2u64 { -856 } else if side == 3u64 { 1000 } else { 0 };
+        let json = "[${pc},{\"name\":\"IPHONE-EXT\",\"x\":${x},\"y\":${y},\"width\":2778,\"height\":1284,\"scale\":1.5}]";
+        let .Some(a) = input_area(json, "IPHONE-EXT") else { assert(false); return };
+        assert(a.x > 0.0 && a.y > 0.0 && a.x+a.w < 1.0 && a.y+a.h < 1.0);
+        if side == 0u64 { assert(a.x+a.w < 1852.0/3452.0); }
+        if side == 1u64 { assert(a.x > 1600.0/3452.0); }
+        if side == 2u64 { assert(a.y+a.h < 856.0/1856.0); }
+        if side == 3u64 { assert(a.y > 1000.0/1856.0); }
+        assert(input_area(json, "missing").is_none());
+    }
+}
+
+test "Hyprland output names are single tokens" {
+    assert(valid_output_name("IPHONE-EXT"));
+    assert(valid_output_name("eDP-2"));
+    assert(!valid_output_name("a b"));
+    assert(!valid_output_name("bad\"name"));
+    assert(!valid_output_name(""));
+}
+
+test "defaults retain Intel zero copy and HEVC remains opt in" {
+    let c = sanitize_config(default_config());
+    assert(c.zero_copy && c.codec == "h264");
+    assert(c.bitrate_kbps == 12000u64);
+}

@@ -17,7 +17,8 @@
 #include <sys/prctl.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
-#include <linux/dma-buf.h>
+#include <sys/socket.h>
+#include <sys/random.h>
 #include <linux/uinput.h>
 
 #include <wayland-client.h>
@@ -91,16 +92,16 @@ typedef struct {
     char vaapi_device[128];
 
     // WebRTC
-    int pc;
-    int video_track;
-    int audio_track;
+    atomic_int pc;
+    atomic_int video_track;
+    atomic_int audio_track;
     int dc;
     atomic_bool peer_connected;
     atomic_bool video_open;
     atomic_bool audio_open;
     atomic_bool force_keyframe;
     atomic_bool running;
-    atomic_bool config_dirty;
+    atomic_uint_fast64_t last_vpp_us, last_send_us, last_queue_us;
 
     // Offer/Answer gathering sync
     pthread_mutex_t sdp_lock;
@@ -117,7 +118,18 @@ typedef struct {
 
     // Input (uinput)
     int uinput_fd;
-    int uinput_touch_fd;
+    int wheel_remainder;
+    bool hires_wheel;
+    char receiver[384];
+    double receiver_at;
+    uint64_t superseded, repeated;
+    int stream_width, stream_height, refresh_mhz;
+    atomic_uint_fast64_t pending_input_us;
+    double input_frame_ms;
+    unsigned input_samples;
+    double queue_mean_ms, vpp_mean_ms, work_p95_ms;
+    double x, y, w, h;
+    double started_at, disconnected_at;
 
     // Telemetry
     atomic_bool zero_copy_active;
@@ -125,7 +137,7 @@ typedef struct {
     atomic_uint_fast64_t frames_skipped;
     atomic_uint_fast64_t bytes_sent;
     atomic_uint_fast64_t last_encode_us;
-    atomic_uint_fast64_t last_capture_us;
+    atomic_uint_fast64_t last_capture_us, last_wait_us, frames_captured;
     double stats_window_start;
     uint64_t stats_window_frames;
     uint64_t stats_window_bytes;
@@ -217,12 +229,15 @@ static void uinput_emit(int fd, uint16_t type, uint16_t code, int32_t val) {
     ie.type = type;
     ie.code = code;
     ie.value = val;
-    (void)write(fd, &ie, sizeof(ie));
+    if (write(fd, &ie, sizeof(ie)) == sizeof(ie) && type == EV_SYN) {
+        uint_fast64_t empty = 0;
+        atomic_compare_exchange_strong(&g_bc.pending_input_us, &empty, now_us());
+    }
 }
 
 static void uinput_init(void) {
     if (g_bc.uinput_fd >= 0) return;
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
 
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
@@ -233,27 +248,32 @@ static void uinput_init(void) {
         ioctl(fd, UI_SET_KEYBIT, k);
     }
     ioctl(fd, UI_SET_EVBIT, EV_REL);
-    ioctl(fd, UI_SET_RELBIT, REL_X);
-    ioctl(fd, UI_SET_RELBIT, REL_Y);
+    if (g_bc.cfg.input_mode == 1) {
+        ioctl(fd, UI_SET_RELBIT, REL_X);
+        ioctl(fd, UI_SET_RELBIT, REL_Y);
+    }
     ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
+    g_bc.hires_wheel = ioctl(fd, UI_SET_RELBIT, REL_WHEEL_HI_RES) == 0;
+    g_bc.wheel_remainder = 0;
     ioctl(fd, UI_SET_RELBIT, REL_HWHEEL);
 
-    ioctl(fd, UI_SET_EVBIT, EV_ABS);
-    ioctl(fd, UI_SET_ABSBIT, ABS_X);
-    ioctl(fd, UI_SET_ABSBIT, ABS_Y);
+    if (g_bc.cfg.input_mode == 0) {
+        ioctl(fd, UI_SET_EVBIT, EV_ABS);
+        ioctl(fd, UI_SET_ABSBIT, ABS_X);
+        ioctl(fd, UI_SET_ABSBIT, ABS_Y);
 
-    struct uinput_abs_setup abs_x = {0};
-    abs_x.code = ABS_X;
-    abs_x.absinfo.minimum = 0;
-    abs_x.absinfo.maximum = 65535;
-    ioctl(fd, UI_ABS_SETUP, &abs_x);
+        struct uinput_abs_setup abs_x = {0};
+        abs_x.code = ABS_X;
+        abs_x.absinfo.minimum = 0;
+        abs_x.absinfo.maximum = 65535;
+        if (ioctl(fd, UI_ABS_SETUP, &abs_x) < 0) { close(fd); return; }
 
-    struct uinput_abs_setup abs_y = {0};
-    abs_y.code = ABS_Y;
-    abs_y.absinfo.minimum = 0;
-    abs_y.absinfo.maximum = 65535;
-    ioctl(fd, UI_ABS_SETUP, &abs_y);
-
+        struct uinput_abs_setup abs_y = {0};
+        abs_y.code = ABS_Y;
+        abs_y.absinfo.minimum = 0;
+        abs_y.absinfo.maximum = 65535;
+        if (ioctl(fd, UI_ABS_SETUP, &abs_y) < 0) { close(fd); return; }
+    }
     struct uinput_setup usetup;
     memset(&usetup, 0, sizeof(usetup));
     usetup.id.bustype = BUS_VIRTUAL;
@@ -297,7 +317,10 @@ static bool json_get_double(const char *json, const char *key, double *out) {
     const char *p = strstr(json, pat);
     if (!p) return false;
     p += strlen(pat);
-    *out = strtod(p, NULL);
+    char *end;
+    double v = strtod(p, &end);
+    if (p == end || !isfinite(v) || fabs(v) > 1000000) return false;
+    *out = v;
     return true;
 }
 
@@ -319,9 +342,9 @@ static int map_js_key_to_linux(const char *code) {
     if (strlen(code) == 1) {
         char c = code[0];
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        static const char *map = "qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./";
+        static const char map[] = "qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./";
         static const int base = KEY_Q;
-        const char *f = strchr(map, c);
+        const char *f = memchr(map, c, sizeof(map) - 1);
         if (f) return base + (int)(f - map);
         if (c >= '1' && c <= '9') return KEY_1 + (c - '1');
         if (c == '0') return KEY_0;
@@ -331,7 +354,13 @@ static int map_js_key_to_linux(const char *code) {
     return 0;
 }
 
-int32_t bc_inject_input(const char *event_json) {
+void bc_input_area(double x, double y, double w, double h) {
+    pthread_mutex_lock(&g_bc.lock);
+    g_bc.x = x; g_bc.y = y; g_bc.w = w; g_bc.h = h;
+    pthread_mutex_unlock(&g_bc.lock);
+}
+
+static int32_t inject_locked(const char *event_json) {
     if (!event_json) return -1;
     if (g_bc.cfg.input_mode == 2) return 0; // view_only
     if (g_bc.uinput_fd < 0) uinput_init();
@@ -340,6 +369,7 @@ int32_t bc_inject_input(const char *event_json) {
     char type[32] = "";
     if (!json_get_str(event_json, "t", type, sizeof(type))) return -1;
 
+    if (!g_bc.cfg.input_mode && g_bc.w <= 0) return -1;
     if (strcmp(type, "rel") == 0) {
         double dx = 0, dy = 0;
         json_get_double(event_json, "dx", &dx);
@@ -349,14 +379,14 @@ int32_t bc_inject_input(const char *event_json) {
         uinput_emit(g_bc.uinput_fd, EV_SYN, SYN_REPORT, 0);
     } else if (strcmp(type, "abs") == 0) {
         double x = 0, y = 0;
-        json_get_double(event_json, "x", &x);
-        json_get_double(event_json, "y", &y);
+        if (g_bc.cfg.input_mode != 0 || !json_get_double(event_json, "x", &x) ||
+            !json_get_double(event_json, "y", &y)) return -1;
         if (x < 0.0) x = 0.0;
         if (x > 1.0) x = 1.0;
         if (y < 0.0) y = 0.0;
         if (y > 1.0) y = 1.0;
-        uinput_emit(g_bc.uinput_fd, EV_ABS, ABS_X, (int32_t)(x * 65535.0));
-        uinput_emit(g_bc.uinput_fd, EV_ABS, ABS_Y, (int32_t)(y * 65535.0));
+        uinput_emit(g_bc.uinput_fd, EV_ABS, ABS_X, (int32_t)((g_bc.x + x * g_bc.w) * 65535.0 + 0.5));
+        uinput_emit(g_bc.uinput_fd, EV_ABS, ABS_Y, (int32_t)((g_bc.y + y * g_bc.h) * 65535.0 + 0.5));
         uinput_emit(g_bc.uinput_fd, EV_SYN, SYN_REPORT, 0);
     } else if (strcmp(type, "btn") == 0) {
         double b = 0, d = 0;
@@ -371,7 +401,17 @@ int32_t bc_inject_input(const char *event_json) {
         double dy = 0, dx = 0;
         json_get_double(event_json, "dy", &dy);
         json_get_double(event_json, "dx", &dx);
-        if ((int)dy != 0) uinput_emit(g_bc.uinput_fd, EV_REL, REL_WHEEL, (int32_t)dy);
+        // v120 units keep sub-notch gestures. Also emit the corresponding
+        // legacy detents for consumers without high-resolution wheel support.
+        double units;
+        if (!json_get_double(event_json, "v120", &units)) units = dy * 120;
+        int delta = (int)fmax(-1200, fmin(1200, units));
+        if (delta && g_bc.hires_wheel)
+            uinput_emit(g_bc.uinput_fd, EV_REL, REL_WHEEL_HI_RES, delta);
+        g_bc.wheel_remainder += delta;
+        int steps = g_bc.wheel_remainder / 120;
+        g_bc.wheel_remainder %= 120;
+        if (steps) uinput_emit(g_bc.uinput_fd, EV_REL, REL_WHEEL, steps);
         if ((int)dx != 0) uinput_emit(g_bc.uinput_fd, EV_REL, REL_HWHEEL, (int32_t)dx);
         uinput_emit(g_bc.uinput_fd, EV_SYN, SYN_REPORT, 0);
     } else if (strcmp(type, "key") == 0) {
@@ -397,6 +437,7 @@ int32_t bc_inject_input(const char *event_json) {
 typedef struct {
     struct wl_output *output;
     uint32_t global_name;
+    int refresh_mhz;
     char name[128];
 } WlOutputEntry;
 
@@ -411,6 +452,7 @@ typedef struct {
     struct ext_image_copy_capture_manager_v1 *capture_mgr;
 
     WlOutputEntry outputs[16];
+    WlOutputEntry *selected;
     int output_count;
 
     struct ext_image_capture_source_v1 *source;
@@ -446,7 +488,7 @@ typedef struct {
     struct ext_image_copy_capture_frame_v1 *pending_frame;
     int capture_idx;
     int encode_idx;
-    atomic_int locked_slot; // slot currently being read by video_loop VPP (-1 if none)
+    uint64_t submitted_us, presented_us;
     bool have_frame;
     bool frame_done;
     bool frame_failed;
@@ -458,7 +500,8 @@ static void wl_output_handle_geometry(void *d, struct wl_output *o, int32_t x, i
     (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)make; (void)model; (void)tr;
 }
 static void wl_output_handle_mode(void *d, struct wl_output *o, uint32_t f, int32_t w, int32_t h, int32_t r) {
-    (void)d; (void)o; (void)f; (void)w; (void)h; (void)r;
+    (void)o; (void)w; (void)h;
+    if (f & WL_OUTPUT_MODE_CURRENT) ((WlOutputEntry *)d)->refresh_mhz = r;
 }
 static void wl_output_handle_done(void *d, struct wl_output *o) { (void)d; (void)o; }
 static void wl_output_handle_scale(void *d, struct wl_output *o, int32_t s) { (void)d; (void)o; (void)s; }
@@ -509,13 +552,17 @@ static const struct wl_registry_listener g_registry_listener = {
 static void sess_buffer_size(void *data, struct ext_image_copy_capture_session_v1 *s, uint32_t w, uint32_t h) {
     (void)s;
     WlCapture *cap = (WlCapture *)data;
+    if (cap->constraints_done && (w != cap->buf_w || h != cap->buf_h)) {
+        cap->session_stopped = true;
+        return;
+    }
     cap->buf_w = w;
     cap->buf_h = h;
 }
 static void sess_shm_format(void *data, struct ext_image_copy_capture_session_v1 *s, uint32_t fmt) {
     (void)s;
     WlCapture *cap = (WlCapture *)data;
-    if (!cap->has_shm_fmt || fmt == WL_SHM_FORMAT_XRGB8888 || fmt == WL_SHM_FORMAT_ARGB8888) {
+    if (fmt == WL_SHM_FORMAT_XRGB8888 || fmt == WL_SHM_FORMAT_ARGB8888) {
         cap->shm_fmt = fmt;
         cap->has_shm_fmt = true;
     }
@@ -557,7 +604,8 @@ static void frame_damage(void *data, struct ext_image_copy_capture_frame_v1 *f, 
     if (w > 0 && h > 0) ((WlCapture *)data)->frame_has_damage = true;
 }
 static void frame_pres_time(void *d, struct ext_image_copy_capture_frame_v1 *f, uint32_t hi, uint32_t lo, uint32_t ns) {
-    (void)d; (void)f; (void)hi; (void)lo; (void)ns;
+    (void)f;
+    ((WlCapture *)d)->presented_us = (((uint64_t)hi << 32) | lo) * 1000000ULL + ns / 1000;
 }
 static void frame_ready(void *data, struct ext_image_copy_capture_frame_v1 *f) {
     (void)f;
@@ -624,6 +672,7 @@ static bool wl_capture_alloc_dmabuf(WlCapture *cap, const char *drm_node) {
         }
 
         struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(cap->dmabuf_mgr);
+        if (!params) { wl_capture_free_buffers(cap); return false; }
         zwp_linux_buffer_params_v1_add(params, cap->dmabuf_fd[i], 0,
             cap->dmabuf_offset[i], cap->dmabuf_stride[i],
             (uint32_t)(cap->dmabuf_mod[i] >> 32), (uint32_t)(cap->dmabuf_mod[i] & 0xffffffffULL));
@@ -653,6 +702,7 @@ static bool wl_capture_alloc_shm(WlCapture *cap) {
         cap->shm_fd[i] = fd;
         cap->shm_data[i] = ptr;
         cap->shm_pool[i] = wl_shm_create_pool(cap->shm, fd, (int32_t)sz);
+        if (!cap->shm_pool[i]) { wl_capture_free_buffers(cap); return false; }
         cap->wl_buf[i] = wl_shm_pool_create_buffer(cap->shm_pool[i], 0,
             (int32_t)cap->buf_w, (int32_t)cap->buf_h, (int32_t)stride,
             cap->has_shm_fmt ? cap->shm_fmt : WL_SHM_FORMAT_XRGB8888);
@@ -666,10 +716,13 @@ static bool wl_capture_alloc_shm(WlCapture *cap) {
 
 static void wl_capture_submit_async(WlCapture *cap) {
     if (cap->pending_frame || cap->session_stopped) return;
+    cap->presented_us = 0;
+    cap->submitted_us = now_us();
     cap->frame_done = false;
     cap->frame_failed = false;
     cap->frame_has_damage = false;
     struct ext_image_copy_capture_frame_v1 *f = ext_image_copy_capture_session_v1_create_frame(cap->session);
+    if (!f) { cap->session_stopped = true; return; }
     ext_image_copy_capture_frame_v1_add_listener(f, &g_frame_listener, cap);
     ext_image_copy_capture_frame_v1_attach_buffer(f, cap->wl_buf[cap->capture_idx]);
     ext_image_copy_capture_frame_v1_damage_buffer(f, 0, 0, (int32_t)cap->buf_w, (int32_t)cap->buf_h);
@@ -685,13 +738,13 @@ static bool wl_capture_init(WlCapture *cap, const char *target_monitor, bool pre
         cap->dmabuf_fd[i] = -1;
         cap->shm_fd[i] = -1;
     }
-    atomic_store(&cap->locked_slot, -1);
+
     cap->display = wl_display_connect(NULL);
     if (!cap->display) return false;
     cap->registry = wl_display_get_registry(cap->display);
+    if (!cap->registry) return false;
     wl_registry_add_listener(cap->registry, &g_registry_listener, cap);
-    wl_display_roundtrip(cap->display);
-    wl_display_roundtrip(cap->display); // receive wl_output names
+    if (wl_display_roundtrip(cap->display) < 0 || wl_display_roundtrip(cap->display) < 0) return false; // receive wl_output names
 
     if (!cap->shm || !cap->source_mgr || !cap->capture_mgr || cap->output_count == 0) {
         return false;
@@ -700,21 +753,24 @@ static bool wl_capture_init(WlCapture *cap, const char *target_monitor, bool pre
     struct wl_output *chosen = NULL;
     for (int i = 0; i < cap->output_count; i++) {
         if (target_monitor && target_monitor[0] && strcmp(cap->outputs[i].name, target_monitor) == 0) {
-            chosen = cap->outputs[i].output;
+            cap->selected = &cap->outputs[i];
+            chosen = cap->selected->output;
             break;
         }
     }
-    if (!chosen) chosen = cap->outputs[0].output;
+    if (!chosen) return false;
 
     cap->source = ext_output_image_capture_source_manager_v1_create_source(cap->source_mgr, chosen);
+    if (!cap->source) return false;
     cap->session = ext_image_copy_capture_manager_v1_create_session(
         cap->capture_mgr, cap->source, EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
+    if (!cap->session) return false;
     ext_image_copy_capture_session_v1_add_listener(cap->session, &g_session_listener, cap);
 
     double init_deadline = now_sec() + 1.0;
     while (!cap->constraints_done && !cap->session_stopped && atomic_load(&g_bc.running)) {
         while (wl_display_prepare_read(cap->display) != 0) {
-            wl_display_dispatch_pending(cap->display);
+            if (wl_display_dispatch_pending(cap->display) < 0) return false;
             if (cap->constraints_done || cap->session_stopped) break;
         }
         if (cap->constraints_done || cap->session_stopped) break;
@@ -728,18 +784,19 @@ static bool wl_capture_init(WlCapture *cap, const char *target_monitor, bool pre
         int pr = poll(&pfd, 1, 100);
         if (pr > 0) {
             if (wl_display_read_events(cap->display) < 0) return false;
-            wl_display_dispatch_pending(cap->display);
+            if (wl_display_dispatch_pending(cap->display) < 0) return false;
         } else {
             wl_display_cancel_read(cap->display);
             if (pr < 0 && errno != EINTR) return false;
         }
     }
-    if (cap->session_stopped || cap->buf_w == 0 || cap->buf_h == 0) return false;
+    if (!cap->constraints_done || cap->session_stopped || !cap->buf_w || !cap->buf_h ||
+        cap->buf_w > 16384 || cap->buf_h > 16384) return false;
     bool ok = false;
     if (prefer_dmabuf) {
         ok = wl_capture_alloc_dmabuf(cap, g_bc.vaapi_device);
     }
-    if (!ok) {
+    if (!ok && cap->has_shm_fmt) {
         ok = wl_capture_alloc_shm(cap);
     }
     if (!ok) return false;
@@ -768,9 +825,10 @@ static bool wl_capture_poll(WlCapture *cap, int wait_ms, bool *out_new_frame) {
     *out_new_frame = false;
     if (cap->session_stopped) return false;
     if (!cap->pending_frame) wl_capture_submit_async(cap);
+    if (!cap->pending_frame) return false;
 
     while (wl_display_prepare_read(cap->display) != 0) {
-        wl_display_dispatch_pending(cap->display);
+        if (wl_display_dispatch_pending(cap->display) < 0) return false;
     }
     wl_display_flush(cap->display);
 
@@ -778,7 +836,7 @@ static bool wl_capture_poll(WlCapture *cap, int wait_ms, bool *out_new_frame) {
     int pr = poll(&pfd, 1, wait_ms);
     if (pr > 0) {
         if (wl_display_read_events(cap->display) < 0) return false;
-        wl_display_dispatch_pending(cap->display);
+        if (wl_display_dispatch_pending(cap->display) < 0) return false;
     } else {
         wl_display_cancel_read(cap->display);
         if (pr < 0 && errno != EINTR) return false;
@@ -788,21 +846,10 @@ static bool wl_capture_poll(WlCapture *cap, int wait_ms, bool *out_new_frame) {
     if (cap->frame_done && cap->pending_frame) {
         ext_image_copy_capture_frame_v1_destroy(cap->pending_frame);
         cap->pending_frame = NULL;
-        if (!cap->frame_failed) {
-            int just_finished = cap->capture_idx;
-            cap->encode_idx = just_finished;
-            int locked = atomic_load(&cap->locked_slot);
-            // Pick a triple-buffer slot that is NEITHER just_finished NOR locked by VA-API VPP!
-            int next_slot = (just_finished + 1) % BC_NUM_BUFS;
-            if (next_slot == locked) {
-                next_slot = (just_finished + 2) % BC_NUM_BUFS;
-            }
-            cap->capture_idx = next_slot;
-            cap->have_frame = true;
-            *out_new_frame = true;
-        }
-        // Immediately queue the next capture in parallel with encoding!
-        wl_capture_submit_async(cap);
+        if (cap->frame_failed) return false;
+        cap->encode_idx = cap->capture_idx;
+        cap->have_frame = true;
+        *out_new_frame = true;
     }
     return true;
 }
@@ -829,17 +876,16 @@ typedef struct {
     VAContextID vpp_ctx;
     bool vpp_ok;
     VASurfaceID dmabuf_surf[BC_NUM_BUFS];
-    int dmabuf_fd_cached[BC_NUM_BUFS];
+
 } BcEncoder;
 
 static void bc_encoder_vpp_clear_surfs(BcEncoder *enc) {
     if (enc->va_dpy) {
         for (int i = 0; i < BC_NUM_BUFS; i++) {
-            if (enc->dmabuf_surf[i] != VA_INVALID_SURFACE && enc->dmabuf_surf[i] != 0) {
+            if (enc->dmabuf_surf[i] != VA_INVALID_SURFACE) {
                 vaDestroySurfaces(enc->va_dpy, &enc->dmabuf_surf[i], 1);
             }
             enc->dmabuf_surf[i] = VA_INVALID_SURFACE;
-            enc->dmabuf_fd_cached[i] = -1;
         }
     }
 }
@@ -862,7 +908,6 @@ static void bc_encoder_close(BcEncoder *enc) {
 static void bc_encoder_vpp_init(BcEncoder *enc) {
     for (int i = 0; i < BC_NUM_BUFS; i++) {
         enc->dmabuf_surf[i] = VA_INVALID_SURFACE;
-        enc->dmabuf_fd_cached[i] = -1;
     }
     enc->vpp_cfg = VA_INVALID_ID;
     enc->vpp_ctx = VA_INVALID_ID;
@@ -927,7 +972,6 @@ static bool bc_encoder_vpp_blit_dmabuf(BcEncoder *enc, int slot, int dmabuf_fd,
             return false;
         }
         enc->dmabuf_surf[slot] = surf;
-        enc->dmabuf_fd_cached[slot] = dmabuf_fd;
     }
 
     VASurfaceID dst_surf = (VASurfaceID)(uintptr_t)dst_hw_frame->data[3];
@@ -937,7 +981,8 @@ static bool bc_encoder_vpp_blit_dmabuf(BcEncoder *enc, int slot, int dmabuf_fd,
     memset(&param, 0, sizeof(param));
     param.surface = enc->dmabuf_surf[slot];
     param.surface_region = &rect;
-    param.output_region = &rect;
+    VARectangle output = {0, 0, enc->dst_w, enc->dst_h};
+    param.output_region = &output;
     param.output_color_standard = VAProcColorStandardBT709;
     param.pipeline_flags = VA_PROC_PIPELINE_FAST;
 
@@ -948,18 +993,15 @@ static bool bc_encoder_vpp_blit_dmabuf(BcEncoder *enc, int slot, int dmabuf_fd,
         fprintf(stderr, "[blood-cast] vaCreateBuffer(VPP) failed: %s\n", vaErrorStr(bst));
         return false;
     }
-    // Flush/invalidate Intel i915 DMABUF cache coherency before GPU VPP read
-    struct dma_buf_sync sync_start = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
-    (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
-    vaSyncSurface(enc->va_dpy, enc->dmabuf_surf[slot]);
-
     VAStatus st = vaBeginPicture(enc->va_dpy, enc->vpp_ctx, dst_surf);
-    if (st == VA_STATUS_SUCCESS) st = vaRenderPicture(enc->va_dpy, enc->vpp_ctx, &buf_id, 1);
-    if (st == VA_STATUS_SUCCESS) st = vaEndPicture(enc->va_dpy, enc->vpp_ctx);
+    if (st == VA_STATUS_SUCCESS) {
+        st = vaRenderPicture(enc->va_dpy, enc->vpp_ctx, &buf_id, 1);
+        VAStatus end = vaEndPicture(enc->va_dpy, enc->vpp_ctx);
+        if (st == VA_STATUS_SUCCESS) st = end;
+    }
     vaDestroyBuffer(enc->va_dpy, buf_id);
-
-    struct dma_buf_sync sync_end = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
-    (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+    // Keep the source slot reserved until GPU reads have completed.
+    if (st == VA_STATUS_SUCCESS) st = vaSyncSurface(enc->va_dpy, dst_surf);
     if (st != VA_STATUS_SUCCESS) {
         fprintf(stderr, "[blood-cast] VA VPP blit failed: %s\n", vaErrorStr(st));
         return false;
@@ -988,7 +1030,7 @@ static bool bc_encoder_try_open(BcEncoder *enc, const char *codec_name, bool use
     enc->ctx->framerate = (AVRational){safe_fps, 1};
     enc->ctx->bit_rate = (int64_t)bitrate_kbps * 1000;
     enc->ctx->rc_max_rate = (int64_t)bitrate_kbps * 1200;
-    // Tight 250ms VBV buffer: prevents huge Wi-Fi UDP bursts that inflate Safari's jitter buffer
+    // Target 250 ms of VBV at the nominal bitrate.
     enc->ctx->rc_buffer_size = (int)((int64_t)bitrate_kbps * 250);
     if (enc->ctx->rc_buffer_size < 250000) enc->ctx->rc_buffer_size = 250000;
     enc->ctx->gop_size = safe_fps;
@@ -1001,8 +1043,6 @@ static bool bc_encoder_try_open(BcEncoder *enc, const char *codec_name, bool use
     enc->ctx->color_range = AVCOL_RANGE_MPEG;
 
     if (use_vaapi) {
-        // Ensure Intel iHD driver is used instead of libva-nvidia-driver (which has no encoder)
-        setenv("LIBVA_DRIVER_NAME", "iHD", 1);
         if (av_hwdevice_ctx_create(&enc->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI,
                                    g_bc.vaapi_device, NULL, 0) < 0) {
             bc_encoder_close(enc);
@@ -1025,9 +1065,9 @@ static bool bc_encoder_try_open(BcEncoder *enc, const char *codec_name, bool use
         enc->ctx->hw_frames_ctx = hw_frames_ref;
         enc->is_vaapi = true;
         if (strstr(codec_name, "h264") != NULL) {
-            // Main profile Level 5.1 (CABAC crisp text + 0 B-frames + supports up to 120fps)
+            // Level 5.2 is needed above the Level 5.1 macroblock rate.
             enc->ctx->profile = AV_PROFILE_H264_MAIN;
-            enc->ctx->level = 51;
+            enc->ctx->level = (int64_t)((dst_w+15)/16) * ((dst_h+15)/16) * safe_fps > 983040 ? 52 : 51;
         }
         av_opt_set(enc->ctx->priv_data, "rc_mode", "VBR", 0);
         av_opt_set(enc->ctx->priv_data, "async_depth", "1", 0);
@@ -1053,10 +1093,11 @@ static bool bc_encoder_try_open(BcEncoder *enc, const char *codec_name, bool use
     }
 
     enc->sw_frame = av_frame_alloc();
+    if (!enc->sw_frame) { bc_encoder_close(enc); return false; }
     enc->sw_frame->format = use_vaapi ? AV_PIX_FMT_NV12 : enc->ctx->pix_fmt;
     enc->sw_frame->width = dst_w;
     enc->sw_frame->height = dst_h;
-    av_frame_get_buffer(enc->sw_frame, 32);
+    if (av_frame_get_buffer(enc->sw_frame, 32) < 0) { bc_encoder_close(enc); return false; }
 
     if (use_vaapi) {
         enc->hw_frame = av_frame_alloc();
@@ -1066,7 +1107,8 @@ static bool bc_encoder_try_open(BcEncoder *enc, const char *codec_name, bool use
     enc->sws = sws_getContext(src_w, src_h, AV_PIX_FMT_BGR0,
                               dst_w, dst_h, (enum AVPixelFormat)enc->sw_frame->format,
                               SWS_BILINEAR, NULL, NULL, NULL);
-    if (enc->sws) {
+    if (!enc->pkt || !enc->sws || (use_vaapi && !enc->hw_frame)) { bc_encoder_close(enc); return false; }
+    {
         const int *coeffs = sws_getCoefficients(SWS_CS_ITU709);
         sws_setColorspaceDetails(enc->sws, coeffs, 1, coeffs, 0, 0, 1 << 16, 1 << 16);
     }
@@ -1075,7 +1117,9 @@ static bool bc_encoder_try_open(BcEncoder *enc, const char *codec_name, bool use
     enc->dst_w = dst_w;
     enc->dst_h = dst_h;
     if (use_vaapi) bc_encoder_vpp_init(enc);
+    pthread_mutex_lock(&g_bc.lock);
     snprintf(g_bc.active_encoder, sizeof(g_bc.active_encoder), "%s", codec_name);
+    pthread_mutex_unlock(&g_bc.lock);
     return true;
 }
 
@@ -1108,19 +1152,23 @@ static bool bc_encoder_open(BcEncoder *enc, int src_w, int src_h, const BcConfig
 typedef struct {
     WlCapture cap;
     pthread_mutex_t frame_lock;
-    pthread_cond_t frame_cond;
+    pthread_cond_t available;
+
     // SHM fallback buffer
     uint8_t *latest_bgra;
     size_t latest_cap;
     // DMABUF zero-copy descriptor
     bool latest_is_dmabuf;
     int latest_slot;
+    atomic_int locked_slot;
+    uint64_t generation, ready_us;
     int latest_dmabuf_fd;
     uint32_t latest_stride;
     uint32_t latest_offset;
     uint64_t latest_mod;
 
     int latest_w;
+    int refresh_mhz;
     int latest_h;
     uint64_t latest_seq;
     atomic_bool cap_running;
@@ -1133,6 +1181,7 @@ typedef struct {
 static void *capture_thread_fn(void *arg) {
     CapShared *cs = (CapShared *)arg;
     bool cap_ok = false;
+    unsigned failures = 0;
 
     while (atomic_load(&cs->cap_running) && atomic_load(&g_bc.running)) {
         if (atomic_exchange(&cs->cap_restart, false) && cap_ok) {
@@ -1150,13 +1199,20 @@ static void *capture_thread_fn(void *arg) {
             bool want_dmabuf = cs->prefer_dmabuf && !atomic_load(&cs->force_shm);
             cap_ok = wl_capture_init(&cs->cap, cs->target_monitor, want_dmabuf);
             if (!cap_ok) {
+                wl_capture_close(&cs->cap);
+                if (++failures >= 30) { g_bc.running = false; break; }
                 sleep_ms(100);
                 continue;
             }
+            pthread_mutex_lock(&cs->frame_lock);
+            cs->generation++;
+            pthread_mutex_unlock(&cs->frame_lock);
         }
 
         bool got_new = false;
         if (!wl_capture_poll(&cs->cap, 50, &got_new)) {
+            if (++failures >= 3 && cs->cap.use_dmabuf) cs->force_shm = true;
+            if (failures >= 30) { g_bc.running = false; break; }
             pthread_mutex_lock(&cs->frame_lock);
             cs->latest_is_dmabuf = false;
             cs->latest_dmabuf_fd = -1;
@@ -1169,6 +1225,7 @@ static void *capture_thread_fn(void *arg) {
             continue;
         }
         if (got_new && cs->cap.have_frame) {
+            failures = 0;
             uint64_t t0 = now_us();
             pthread_mutex_lock(&cs->frame_lock);
             if (cs->cap.use_dmabuf) {
@@ -1183,7 +1240,6 @@ static void *capture_thread_fn(void *arg) {
                 cs->latest_w = (int)cs->cap.buf_w;
                 cs->latest_h = (int)cs->cap.buf_h;
                 cs->latest_seq++;
-                pthread_cond_signal(&cs->frame_cond);
             } else {
                 size_t sz = (size_t)cs->cap.buf_w * (size_t)cs->cap.buf_h * 4;
                 if (sz > cs->latest_cap) {
@@ -1199,11 +1255,21 @@ static void *capture_thread_fn(void *arg) {
                     cs->latest_w = (int)cs->cap.buf_w;
                     cs->latest_h = (int)cs->cap.buf_h;
                     cs->latest_seq++;
-                    pthread_cond_signal(&cs->frame_cond);
                 }
             }
+            cs->refresh_mhz = cs->cap.selected->refresh_mhz;
+            cs->ready_us = t0;
+            pthread_cond_signal(&cs->available);
+            // Publish and select the next write slot under the same lock as reservation.
+            int next = (cs->cap.encode_idx + 1) % BC_NUM_BUFS;
+            if (next == atomic_load(&cs->locked_slot)) next = (next + 1) % BC_NUM_BUFS;
+            cs->cap.capture_idx = next;
             pthread_mutex_unlock(&cs->frame_lock);
-            atomic_store(&g_bc.last_capture_us, now_us() - t0);
+            atomic_fetch_add(&g_bc.frames_captured, 1);
+            atomic_store(&g_bc.last_wait_us, t0 - cs->cap.submitted_us);
+            uint64_t presented = cs->cap.presented_us;
+            atomic_store(&g_bc.last_capture_us, presented && presented <= t0 ? t0 - presented : UINT64_MAX);
+            wl_capture_submit_async(&cs->cap);
         }
     }
 
@@ -1211,21 +1277,52 @@ static void *capture_thread_fn(void *arg) {
     return NULL;
 }
 
+static struct timespec shift_ns(struct timespec t, long ns) {
+    t.tv_nsec += ns;
+    if (t.tv_nsec < 0) { t.tv_sec--; t.tv_nsec += 1000000000L; }
+    if (t.tv_nsec >= 1000000000L) { t.tv_sec++; t.tv_nsec -= 1000000000L; }
+    return t;
+}
+
+// Only repeats consume the extra grace period. A fresh capture can arrive
+// early, but never move the next repeat forward and accumulate excess sends.
+static struct timespec advance_tick(struct timespec due, struct timespec now, long step_ns) {
+    int64_t ahead = (due.tv_sec - now.tv_sec) * 1000000000LL + due.tv_nsec - now.tv_nsec;
+    // Bound accumulated phase error if the compositor runs slightly fast.
+    if (ahead < 0) ahead = 0;
+    if (ahead > step_ns / 2) ahead = step_ns / 2;
+    return shift_ns(now, step_ns + (long)ahead);
+}
+
+// Measure the oldest pending event up to the first subsequently ready frame.
+// This does not imply the application has painted the event yet.
+static uint64_t input_to_send(uint64_t ready, uint64_t sent) {
+    uint_fast64_t event = atomic_load(&g_bc.pending_input_us);
+    if (!event || event > ready || sent < ready) return 0;
+    if (!atomic_compare_exchange_strong(&g_bc.pending_input_us, &event, 0)) return 0;
+    return sent - event;
+}
+
+static int compare_us(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
 static void *video_loop(void *arg) {
     (void)arg;
     CapShared cs;
     memset(&cs, 0, sizeof(cs));
     pthread_mutex_init(&cs.frame_lock, NULL);
-    pthread_condattr_t cattr;
-    pthread_condattr_init(&cattr);
-    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-    pthread_cond_init(&cs.frame_cond, &cattr);
-    pthread_condattr_destroy(&cattr);
-
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&cs.available, &attr);
+    pthread_condattr_destroy(&attr);
     pthread_mutex_lock(&g_bc.lock);
     snprintf(cs.target_monitor, sizeof(cs.target_monitor), "%s", g_bc.cfg.monitor_name);
     cs.prefer_dmabuf = (g_bc.cfg.zero_copy != 0) && (g_bc.cfg.encoder_mode == 0 || g_bc.cfg.encoder_mode == 1);
     pthread_mutex_unlock(&g_bc.lock);
+    atomic_init(&cs.locked_slot, -1);
     atomic_store(&cs.cap_running, true);
     atomic_store(&cs.cap_restart, false);
     atomic_store(&cs.force_shm, false);
@@ -1233,13 +1330,19 @@ static void *video_loop(void *arg) {
 
     pthread_t cap_tid;
     bool cap_started = (pthread_create(&cap_tid, NULL, capture_thread_fn, &cs) == 0);
+    if (!cap_started) g_bc.running = false;
 
     BcEncoder enc;
     memset(&enc, 0, sizeof(enc));
     bool enc_ok = false;
     bool hw_frame_valid = false;
     uint64_t last_encoded_seq = 0;
-    uint64_t idle_ticks = 0;
+    uint64_t idle_ticks = 0, generation = 0;
+    uint64_t work[256], queue_sum = 0, vpp_sum = 0;
+    size_t samples = 0;
+    uint64_t repeated = 0, superseded = 0, input_sum = 0;
+    unsigned input_samples = 0;
+    bool started = false;
     uint8_t *local_bgra = NULL;
     size_t local_cap = 0;
     prctl(PR_SET_TIMERSLACK, 50000L, 0, 0, 0); // 50us timer precision for rock-solid 60/120 FPS
@@ -1256,35 +1359,30 @@ static void *video_loop(void *arg) {
         BcConfig cfg;
         pthread_mutex_lock(&g_bc.lock);
         cfg = g_bc.cfg;
-        bool dirty = atomic_exchange(&g_bc.config_dirty, false);
         pthread_mutex_unlock(&g_bc.lock);
-
-        if (dirty) {
-            snprintf(cs.target_monitor, sizeof(cs.target_monitor), "%s", cfg.monitor_name);
-            cs.prefer_dmabuf = (cfg.zero_copy != 0) && (cfg.encoder_mode == 0 || cfg.encoder_mode == 1);
-            atomic_store(&cs.force_shm, false);
-            atomic_store(&cs.cap_restart, true);
-            if (enc_ok) { bc_encoder_close(&enc); enc_ok = false; }
-            hw_frame_valid = false;
-            last_encoded_seq = 0;
-        }
 
         int target_fps = cfg.fps > 0 ? cfg.fps : 60;
         long step_ns = 1000000000L / (long)target_fps;
 
-        // Advance phase-locked monotonic deadline (only resync if >2 frames behind!)
-        next_tick.tv_nsec += step_ns;
-        while (next_tick.tv_nsec >= 1000000000L) {
-            next_tick.tv_sec += 1;
-            next_tick.tv_nsec -= 1000000000L;
+        // A matched output already paces us. A second free-running clock
+        // would introduce a variable wait of up to one refresh. Keep a
+        // rate limiter for faster mirrors and outputs of unknown frequency.
+        bool idle = idle_ticks >= 2 || !enc_ok;
+        struct timespec earliest = shift_ns(next_tick, -step_ns * 2 / 5);
+        struct timespec repeat_at = shift_ns(next_tick, idle_ticks == 0 ? step_ns / 2 : 0);
+        bool matched = false;
+        pthread_mutex_lock(&cs.frame_lock);
+        for (;;) {
+            bool fresh = cs.latest_seq != last_encoded_seq && cs.latest_w > 0;
+            matched = cs.refresh_mhz > 0 && cs.refresh_mhz <= target_fps * 1000 + 500;
+            if (fresh && (matched || idle)) break;
+            const struct timespec *until = fresh ? &earliest : &repeat_at;
+            if (pthread_cond_timedwait(&cs.available, &cs.frame_lock, until) != 0) break;
         }
         struct timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
-        int64_t drift_ns = ((int64_t)now_ts.tv_sec - (int64_t)next_tick.tv_sec) * 1000000000LL +
-                           ((int64_t)now_ts.tv_nsec - (int64_t)next_tick.tv_nsec);
-        if (drift_ns > (int64_t)step_ns * 2) {
-            next_tick = now_ts;
-        }
+        next_tick = advance_tick(next_tick, now_ts, step_ns);
+        int refresh_mhz = cs.refresh_mhz;
 
         int cur_w = 0, cur_h = 0;
         uint64_t cur_seq = 0;
@@ -1294,10 +1392,8 @@ static void *video_loop(void *arg) {
         uint64_t d_mod = 0;
         bool swapped_new = false;
 
-        pthread_mutex_lock(&cs.frame_lock);
-        if (cs.latest_seq == last_encoded_seq && drift_ns < 0) {
-            pthread_cond_timedwait(&cs.frame_cond, &cs.frame_lock, &next_tick);
-        }
+        uint64_t current_generation = cs.generation;
+        uint64_t ready_us = cs.ready_us;
         cur_w = cs.latest_w;
         cur_h = cs.latest_h;
         cur_seq = cs.latest_seq;
@@ -1310,6 +1406,7 @@ static void *video_loop(void *arg) {
                 d_offset = cs.latest_offset;
                 d_mod = cs.latest_mod;
                 swapped_new = (d_fd >= 0);
+                if (swapped_new) atomic_store(&cs.locked_slot, d_slot);
             } else if (!is_dmabuf && cs.latest_bgra) {
                 uint8_t *tmp_ptr = local_bgra;
                 size_t tmp_cap = local_cap;
@@ -1322,16 +1419,23 @@ static void *video_loop(void *arg) {
         }
         pthread_mutex_unlock(&cs.frame_lock);
 
-        if (cur_w == 0 || cur_h == 0) {
+        if (current_generation != generation) {
+            if (enc_ok) bc_encoder_vpp_clear_surfs(&enc);
+            hw_frame_valid = false;
+            generation = current_generation;
+        }
+        if (cur_w == 0 || cur_h == 0 || (cur_seq != last_encoded_seq && !swapped_new)) {
             if (d_fd >= 0) close(d_fd);
             continue;
         }
 
+        if (!enc_ok && !swapped_new) continue;
         if (!enc_ok || enc.src_w != cur_w || enc.src_h != cur_h) {
             if (enc_ok) { bc_encoder_close(&enc); enc_ok = false; }
             enc_ok = bc_encoder_open(&enc, cur_w, cur_h, &cfg);
             if (!enc_ok) {
                 if (d_fd >= 0) close(d_fd);
+                atomic_store(&cs.locked_slot, -1);
                 sleep_ms(120);
                 continue;
             }
@@ -1341,14 +1445,11 @@ static void *video_loop(void *arg) {
         }
 
         bool need_kf = atomic_exchange(&g_bc.force_keyframe, false);
-        // Send burst of IDR keyframes in the first second so iOS Safari VideoToolbox locks instantly!
-        if (enc.pts == 0 || enc.pts == 15 || enc.pts == 45) {
-            need_kf = true;
-        }
+        if (enc.pts == 0) need_kf = true;
         if (!swapped_new && !need_kf) {
-            if (d_fd >= 0) close(d_fd);
             idle_ticks++;
-            if (cfg.damage_only && idle_ticks > (uint64_t)target_fps && (idle_ticks % 2 != 0)) {
+            unsigned divisor = target_fps > 30 ? (unsigned)target_fps / 30 : 1;
+            if (cfg.damage_only && idle_ticks > (uint64_t)target_fps && idle_ticks % divisor) {
                 atomic_fetch_add(&g_bc.frames_skipped, 1);
                 continue;
             }
@@ -1356,18 +1457,20 @@ static void *video_loop(void *arg) {
             idle_ticks = 0;
         }
 
+        if (started && swapped_new && cur_seq > last_encoded_seq)
+            superseded += cur_seq - last_encoded_seq - 1;
         uint64_t t1 = now_us();
         AVFrame *to_encode = enc.sw_frame;
 
         if (is_dmabuf && enc.is_vaapi && enc.vpp_ok) {
             if (swapped_new || !hw_frame_valid) {
-                atomic_store(&cs.cap.locked_slot, d_slot);
+
                 av_frame_unref(enc.hw_frame);
                 bool blit_ok = (d_fd >= 0) &&
                     (av_hwframe_get_buffer(enc.ctx->hw_frames_ctx, enc.hw_frame, 0) >= 0) &&
                     bc_encoder_vpp_blit_dmabuf(&enc, d_slot, d_fd, cur_w, cur_h,
                                                d_stride, d_offset, d_mod, enc.hw_frame);
-                atomic_store(&cs.cap.locked_slot, -1);
+                atomic_store(&cs.locked_slot, -1);
                 if (d_fd >= 0) { close(d_fd); d_fd = -1; }
                 if (!blit_ok) {
                     // Seamless automatic fallback to SHM (clear stale DMABUF state first!)
@@ -1396,6 +1499,7 @@ static void *video_loop(void *arg) {
         } else {
             if (d_fd >= 0) { close(d_fd); d_fd = -1; }
             if (is_dmabuf) {
+                atomic_store(&cs.locked_slot, -1);
                 // Encoder is not VA-API (e.g. NVENC/x264) -> switch capture to SHM
                 atomic_store(&cs.force_shm, true);
                 atomic_store(&cs.cap_restart, true);
@@ -1406,33 +1510,64 @@ static void *video_loop(void *arg) {
             if (swapped_new && local_bgra) {
                 const uint8_t *src_slices[1] = { local_bgra };
                 int src_stride[1] = { cur_w * 4 };
-                av_frame_make_writable(enc.sw_frame);
+                if (av_frame_make_writable(enc.sw_frame) < 0) continue;
                 sws_scale(enc.sws, src_slices, src_stride, 0, cur_h,
                           enc.sw_frame->data, enc.sw_frame->linesize);
                 last_encoded_seq = cur_seq;
             }
-            if (enc.is_vaapi) {
+            if (enc.is_vaapi && (swapped_new || !hw_frame_valid)) {
                 av_frame_unref(enc.hw_frame);
                 if (av_hwframe_get_buffer(enc.ctx->hw_frames_ctx, enc.hw_frame, 0) < 0 ||
                     av_hwframe_transfer_data(enc.hw_frame, enc.sw_frame, 0) < 0) {
+                    bc_encoder_close(&enc);
                     enc_ok = false;
+                    // The consumed SHM pixels are in local_bgra. Wait for fresh pixels.
+                    last_encoded_seq = cur_seq;
+                    atomic_store(&cs.cap_restart, true);
                     continue;
                 }
-                to_encode = enc.hw_frame;
+                hw_frame_valid = true;
             }
+            if (enc.is_vaapi) to_encode = enc.hw_frame;
         }
 
+        uint64_t encode_start = now_us();
+        if (swapped_new) {
+            atomic_store(&g_bc.last_queue_us, t1 - ready_us);
+            atomic_store(&g_bc.last_vpp_us, encode_start - t1);
+        }
         to_encode->pts = enc.pts++;
         to_encode->pict_type = need_kf ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 
         if (avcodec_send_frame(enc.ctx, to_encode) >= 0) {
             while (avcodec_receive_packet(enc.ctx, enc.pkt) == 0) {
+                uint64_t send_start = now_us();
+                atomic_store(&g_bc.last_encode_us, send_start - encode_start);
                 uint32_t rtp_ts = 0;
-                double elapsed_s = now_sec() - g_bc.stream_start_t;
+                // Timestamp the frame before GPU work. Encoding spikes should
+                // not change the video sampling timeline.
+                double elapsed_s = t1 / 1000000.0 - g_bc.stream_start_t;
                 rtcTransformSecondsToTimestamp(g_bc.video_track, elapsed_s, &rtp_ts);
                 rtcSetTrackRtpTimestamp(g_bc.video_track, rtp_ts);
-                if (atomic_load(&g_bc.video_open) && g_bc.video_track > 0) {
-                    rtcSendMessage(g_bc.video_track, (const char *)enc.pkt->data, enc.pkt->size);
+                if (atomic_load(&g_bc.video_open) && g_bc.video_track > 0 &&
+                    rtcSendMessage(g_bc.video_track, (const char *)enc.pkt->data, enc.pkt->size) >= 0) {
+                    uint64_t sent = now_us();
+                    atomic_store(&g_bc.last_send_us, sent - send_start);
+                    if (!started) {
+                        started = true;
+                        g_bc.stats_window_start = sent / 1000000.0;
+                        next_tick = shift_ns(now_ts, step_ns);
+                    }
+                    if (swapped_new) {
+                        uint64_t latency = input_to_send(ready_us, sent);
+                        if (latency) { input_sum += latency; input_samples++; }
+                    }
+                    if (!swapped_new) repeated++;
+                    else if (g_bc.frames_encoded && samples < sizeof(work) / sizeof(*work)) {
+                        work[samples++] = sent - t1;
+                        queue_sum += t1 - ready_us;
+                        vpp_sum += encode_start - t1;
+                    }
                     atomic_fetch_add(&g_bc.frames_encoded, 1);
                     atomic_fetch_add(&g_bc.bytes_sent, (uint64_t)enc.pkt->size);
                     g_bc.stats_window_frames++;
@@ -1442,13 +1577,25 @@ static void *video_loop(void *arg) {
             }
         }
         double now = now_sec();
-        uint64_t t2 = now_us();
-        atomic_store(&g_bc.last_encode_us, t2 - t1);
-
         double dt_win = now - g_bc.stats_window_start;
-        if (dt_win >= 1.0) {
+        if (started && dt_win >= 1.0) {
+            qsort(work, samples, sizeof(*work), compare_us);
+            pthread_mutex_lock(&g_bc.lock);
+            g_bc.stream_width = cur_w;
+            g_bc.stream_height = cur_h;
+            g_bc.refresh_mhz = refresh_mhz;
+            g_bc.input_frame_ms = input_samples ? input_sum / (1000.0 * input_samples) : 0;
+            g_bc.input_samples = input_samples;
+            input_sum = input_samples = 0;
+            g_bc.superseded = superseded;
+            g_bc.repeated = repeated;
+            g_bc.queue_mean_ms = samples ? queue_sum / (1000.0 * samples) : 0;
+            g_bc.vpp_mean_ms = samples ? vpp_sum / (1000.0 * samples) : 0;
+            g_bc.work_p95_ms = samples ? work[(95 * samples - 1) / 100] / 1000.0 : 0;
+            samples = queue_sum = vpp_sum = 0;
             g_bc.measured_fps = (double)g_bc.stats_window_frames / dt_win;
             g_bc.measured_mbps = ((double)g_bc.stats_window_bytes * 8.0) / (dt_win * 1000000.0);
+            pthread_mutex_unlock(&g_bc.lock);
             g_bc.stats_window_frames = 0;
             g_bc.stats_window_bytes = 0;
             g_bc.stats_window_start = now;
@@ -1459,7 +1606,7 @@ static void *video_loop(void *arg) {
     if (cap_started) pthread_join(cap_tid, NULL);
     free(cs.latest_bgra);
     free(local_bgra);
-    pthread_cond_destroy(&cs.frame_cond);
+    pthread_cond_destroy(&cs.available);
     pthread_mutex_destroy(&cs.frame_lock);
     if (enc_ok) bc_encoder_close(&enc);
     return NULL;
@@ -1496,7 +1643,6 @@ static void *audio_loop(void *arg) {
 
     int16_t pcm[960 * 2];
     unsigned char opus_out[4000];
-    uint32_t rtp_ts = 0;
 
     while (atomic_load(&g_bc.running)) {
         if (!atomic_load(&g_bc.audio_open) || !g_bc.cfg.audio_enabled) {
@@ -1526,56 +1672,106 @@ static void *audio_loop(void *arg) {
 // ============================================================================
 
 static void on_state_change(int pc, rtcState state, void *ptr) {
-    (void)pc; (void)ptr;
-    if (state == RTC_CONNECTED) {
+    (void)ptr;
+    pthread_mutex_lock(&g_bc.lock);
+    if (pc != g_bc.pc) { pthread_mutex_unlock(&g_bc.lock); return; }
+    if (state == RTC_CONNECTED && g_bc.running) {
         atomic_store(&g_bc.peer_connected, true);
     } else if (state == RTC_DISCONNECTED || state == RTC_FAILED || state == RTC_CLOSED) {
         atomic_store(&g_bc.peer_connected, false);
         atomic_store(&g_bc.video_open, false);
         atomic_store(&g_bc.audio_open, false);
-        atomic_store(&g_bc.running, false); // Immediately stop capture/encode/audio when phone disconnects!
+        if (g_bc.running) g_bc.disconnected_at = now_sec();
+        atomic_store(&g_bc.running, false);
+        uinput_close();
     }
+    pthread_mutex_unlock(&g_bc.lock);
 }
 
 static void on_gathering_state_change(int pc, rtcGatheringState state, void *ptr) {
     (void)ptr;
     if (state == RTC_GATHERING_COMPLETE) {
         pthread_mutex_lock(&g_bc.sdp_lock);
-        rtcGetLocalDescription(pc, g_bc.local_sdp, (int)sizeof(g_bc.local_sdp));
-        g_bc.sdp_ready = true;
+        if (pc == g_bc.pc)
+            g_bc.sdp_ready = rtcGetLocalDescription(pc, g_bc.local_sdp, sizeof(g_bc.local_sdp)) > 0;
         pthread_cond_signal(&g_bc.sdp_cond);
         pthread_mutex_unlock(&g_bc.sdp_lock);
     }
 }
 
 static void on_video_open(int tr, void *ptr) {
-    (void)tr; (void)ptr;
-    atomic_store(&g_bc.video_open, true);
-    atomic_store(&g_bc.force_keyframe, true);
+    (void)ptr;
+    pthread_mutex_lock(&g_bc.lock);
+    if (tr == g_bc.video_track && g_bc.running) {
+        g_bc.video_open = true;
+        g_bc.force_keyframe = true;
+    }
+    pthread_mutex_unlock(&g_bc.lock);
 }
 
 static void on_audio_open(int tr, void *ptr) {
-    (void)tr; (void)ptr;
-    atomic_store(&g_bc.audio_open, true);
+    (void)ptr;
+    pthread_mutex_lock(&g_bc.lock);
+    if (tr == g_bc.audio_track && g_bc.running) g_bc.audio_open = true;
+    pthread_mutex_unlock(&g_bc.lock);
 }
 
 static void on_pli(int tr, void *ptr) {
-    (void)tr; (void)ptr;
-    atomic_store(&g_bc.force_keyframe, true);
+    (void)ptr;
+    pthread_mutex_lock(&g_bc.lock);
+    if (tr == g_bc.video_track) g_bc.force_keyframe = true;
+    pthread_mutex_unlock(&g_bc.lock);
+}
+
+int32_t bc_inject_input(const char *event_json) {
+    pthread_mutex_lock(&g_bc.lock);
+    int rc = inject_locked(event_json);
+    pthread_mutex_unlock(&g_bc.lock);
+    return rc;
+}
+
+// Only retain numeric receiver metrics. Never embed raw channel data in JSON.
+static void receiver_report(const char *json) {
+    static const char *fields[] = {"fps", "buffer_ms", "decode_ms", "rtt_ms",
+        "decoded", "dropped", "lost", "nack", "pli"};
+    char tmp[sizeof(g_bc.receiver)] = "{";
+    size_t used = 1;
+    for (size_t i = 0; i < sizeof(fields)/sizeof(*fields); ++i) {
+        double value;
+        if (!json_get_double(json, fields[i], &value)) continue;
+        int n = snprintf(tmp + used, sizeof(tmp) - used, "%s\"%s\":%.2f",
+                         used > 1 ? "," : "", fields[i], value);
+        if (n < 0 || (size_t)n >= sizeof(tmp) - used - 1) return;
+        used += n;
+    }
+    tmp[used++] = '}';
+    tmp[used] = 0;
+    memcpy(g_bc.receiver, tmp, used + 1);
+    g_bc.receiver_at = now_sec();
 }
 
 static void on_dc_message(int dc, const char *message, int size, void *ptr) {
-    (void)dc; (void)ptr;
-    if (size < 0 && message) {
-        // String message
-        bc_inject_input(message);
+    (void)ptr;
+    if (size >= 0 || !message) return;
+    bool ping = !strncmp(message, "ping:", 5) && strlen(message) < 40;
+    pthread_mutex_lock(&g_bc.lock);
+    bool active = dc == g_bc.dc && g_bc.running;
+    if (active && !ping) {
+        if (!strncmp(message, "stats:", 6)) receiver_report(message + 6);
+        else inject_locked(message);
     }
+    pthread_mutex_unlock(&g_bc.lock);
+    if (active && ping) rtcSendMessage(dc, message, -1);
 }
 
 static void on_datachannel(int pc, int dc, void *ptr) {
-    (void)pc; (void)ptr;
-    g_bc.dc = dc;
-    rtcSetMessageCallback(dc, on_dc_message);
+    (void)ptr;
+    pthread_mutex_lock(&g_bc.lock);
+    bool accept = pc == g_bc.pc && g_bc.running && !g_bc.dc;
+    if (accept) g_bc.dc = dc;
+    pthread_mutex_unlock(&g_bc.lock);
+    if (accept) rtcSetMessageCallback(dc, on_dc_message);
+    else rtcDeleteDataChannel(dc);
 }
 
 // ============================================================================
@@ -1589,7 +1785,8 @@ int32_t bc_init(void) {
     pthread_mutex_init(&g_bc.sdp_lock, NULL);
     pthread_cond_init(&g_bc.sdp_cond, NULL);
     g_bc.uinput_fd = -1;
-    g_bc.uinput_touch_fd = -1;
+    g_bc.last_capture_us = UINT64_MAX;
+    setenv("LIBVA_DRIVER_NAME", "iHD", 1);
     detect_intel_vaapi_device(g_bc.vaapi_device, sizeof(g_bc.vaapi_device));
     snprintf(g_bc.cfg.monitor_name, sizeof(g_bc.cfg.monitor_name), "IPHONE-EXT");
     g_bc.cfg.width = 1920;
@@ -1608,7 +1805,11 @@ int32_t bc_init(void) {
 void bc_shutdown(void) {
     if (!g_bc.initialized) return;
     bc_session_stop();
+    rtcCleanup();
     uinput_close();
+    pthread_cond_destroy(&g_bc.sdp_cond);
+    pthread_mutex_destroy(&g_bc.sdp_lock);
+    pthread_mutex_destroy(&g_bc.lock);
     g_bc.initialized = false;
 }
 
@@ -1628,6 +1829,7 @@ int32_t bc_session_configure(
 ) {
     if (!g_bc.initialized) bc_init();
     pthread_mutex_lock(&g_bc.lock);
+    if (g_bc.pc > 0) { pthread_mutex_unlock(&g_bc.lock); return -1; }
     if (monitor_name && monitor_name[0]) {
         snprintf(g_bc.cfg.monitor_name, sizeof(g_bc.cfg.monitor_name), "%s", monitor_name);
     }
@@ -1642,12 +1844,20 @@ int32_t bc_session_configure(
     g_bc.cfg.audio_bitrate_kbps = audio_bitrate_kbps > 0 ? audio_bitrate_kbps : 128;
     g_bc.cfg.input_mode = input_mode;
     g_bc.cfg.zero_copy = zero_copy;
-    atomic_store(&g_bc.config_dirty, true);
+
     pthread_mutex_unlock(&g_bc.lock);
     return 0;
 }
 
+// Blood serializes lifecycle operations. Detach first, then join without
+// holding the callback mutex. Track handles remain valid until workers exit.
 void bc_session_stop(void) {
+    pthread_mutex_lock(&g_bc.lock);
+    int pc = atomic_exchange(&g_bc.pc, 0);
+    int dc = g_bc.dc;
+    g_bc.dc = 0;
+    uinput_close();
+    pthread_mutex_unlock(&g_bc.lock);
     atomic_store(&g_bc.running, false);
     atomic_store(&g_bc.video_open, false);
     atomic_store(&g_bc.audio_open, false);
@@ -1661,14 +1871,65 @@ void bc_session_stop(void) {
         pthread_join(g_bc.audio_thread, NULL);
         g_bc.audio_thread_started = false;
     }
-    if (g_bc.pc > 0) {
-        rtcClosePeerConnection(g_bc.pc);
-        rtcDeletePeerConnection(g_bc.pc);
-        g_bc.pc = 0;
-        g_bc.video_track = 0;
-        g_bc.audio_track = 0;
-        g_bc.dc = 0;
+    pthread_mutex_lock(&g_bc.lock);
+    int video = g_bc.video_track, audio = g_bc.audio_track;
+    g_bc.video_track = g_bc.audio_track = 0;
+    g_bc.measured_fps = g_bc.measured_mbps = 0;
+    g_bc.repeated = g_bc.superseded = 0;
+    g_bc.stream_width = g_bc.stream_height = g_bc.refresh_mhz = 0;
+    g_bc.pending_input_us = g_bc.input_samples = 0;
+    g_bc.input_frame_ms = 0;
+    g_bc.queue_mean_ms = g_bc.vpp_mean_ms = g_bc.work_p95_ms = 0;
+    g_bc.receiver[0] = 0;
+    g_bc.active_encoder[0] = 0;
+    g_bc.zero_copy_active = false;
+    g_bc.last_capture_us = UINT64_MAX;
+    g_bc.frames_captured = g_bc.frames_encoded = g_bc.frames_skipped = g_bc.bytes_sent = 0;
+    g_bc.last_wait_us = g_bc.last_queue_us = g_bc.last_vpp_us = 0;
+    g_bc.last_encode_us = g_bc.last_send_us = 0;
+    pthread_mutex_unlock(&g_bc.lock);
+    if (dc > 0) rtcDeleteDataChannel(dc);
+    if (video > 0) rtcDeleteTrack(video);
+    if (audio > 0) rtcDeleteTrack(audio);
+    if (pc > 0) {
+        rtcClosePeerConnection(pc);
+        rtcDeletePeerConnection(pc);
     }
+}
+
+int32_t bc_expired(void) {
+    pthread_mutex_lock(&g_bc.lock);
+    bool expired = g_bc.pc > 0 && (!g_bc.running ?
+        now_sec() - g_bc.disconnected_at > 2.0 :
+        (!g_bc.peer_connected && now_sec() - g_bc.started_at > 15.0));
+    pthread_mutex_unlock(&g_bc.lock);
+    return expired;
+}
+
+// Browser payload numbers are dynamic, including H265 and Opus.
+static int offered_pt(const char *sdp, const char *codec) {
+    int fallback = -1;
+    for (const char *p = sdp; p && *p; ) {
+        int pt; char name[24];
+        if (sscanf(p, "a=rtpmap:%3d %23[^/]/", &pt, name) == 2 &&
+            pt >= 0 && pt <= 127 && !strcasecmp(name, codec)) {
+            if (strcasecmp(codec, "H264")) return pt;
+            char key[32];
+            snprintf(key, sizeof(key), "\na=fmtp:%d ", pt);
+            const char *fmt = strstr(sdp, key);
+            if (fmt) {
+                fmt++;
+                size_t len = strcspn(fmt, "\r\n");
+                if (memmem(fmt, len, "packetization-mode=1", 20)) {
+                    if (memmem(fmt, len, "profile-level-id=4d", 19)) return pt;
+                    if (fallback < 0) fallback = pt;
+                }
+            }
+        }
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return fallback;
 }
 
 int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap) {
@@ -1677,7 +1938,10 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
 
     // Stop any previous peer session cleanly
     bc_session_stop();
-    uinput_init();
+    int video_pt = offered_pt(offer_sdp, g_bc.cfg.codec_mode ? "H265" : "H264");
+    int audio_pt = offered_pt(offer_sdp, "opus");
+    if (video_pt < 0 || (g_bc.cfg.audio_enabled && audio_pt < 0)) return -7;
+    if (g_bc.cfg.input_mode != 2) uinput_init();
 
     rtcConfiguration cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1685,7 +1949,10 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
     cfg.forceMediaTransport = true;
 
     int pc = rtcCreatePeerConnection(&cfg);
-    if (pc < 0) return -2;
+    if (pc < 0) { uinput_close(); return -2; }
+    g_bc.disconnected_at = 0;
+    g_bc.started_at = now_sec();
+    g_bc.running = true;
     g_bc.pc = pc;
 
     rtcSetStateChangeCallback(pc, on_state_change);
@@ -1697,13 +1964,16 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
     memset(&vinit, 0, sizeof(vinit));
     vinit.direction = RTC_DIRECTION_SENDONLY;
     vinit.codec = (g_bc.cfg.codec_mode == 1) ? RTC_CODEC_H265 : RTC_CODEC_H264;
-    vinit.payloadType = 96;
+    vinit.payloadType = video_pt;
     vinit.ssrc = 42;
     vinit.mid = "0";
     vinit.name = "bloodcast-video";
     vinit.msid = "bloodcast";
     vinit.trackId = "video0";
-    vinit.profile = (g_bc.cfg.codec_mode == 1) ? NULL : "profile-level-id=4d4033;packetization-mode=1;level-asymmetry-allowed=1";
+    int64_t blocks = (int64_t)((g_bc.cfg.width+15)/16) * ((g_bc.cfg.height+15)/16) * g_bc.cfg.fps;
+    vinit.profile = g_bc.cfg.codec_mode ? NULL : blocks > 983040 ?
+        "profile-level-id=4d4034;packetization-mode=1;level-asymmetry-allowed=1" :
+        "profile-level-id=4d4033;packetization-mode=1;level-asymmetry-allowed=1";
 
     int vtr = rtcAddTrackEx(pc, &vinit);
     if (vtr < 0) { bc_session_stop(); return -3; }
@@ -1713,19 +1983,18 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
     memset(&vp, 0, sizeof(vp));
     vp.ssrc = 42;
     vp.cname = "bloodcast-video";
-    vp.payloadType = 96;
+    vp.payloadType = video_pt;
     vp.clockRate = 90000;
     vp.maxFragmentSize = 1180; // Avoid Wi-Fi UDP IP fragmentation (prevents H.264 visual glitches)
     vp.nalSeparator = RTC_NAL_SEPARATOR_START_SEQUENCE;
-    if (g_bc.cfg.codec_mode == 1) {
-        rtcSetH265Packetizer(vtr, &vp);
-    } else {
-        rtcSetH264Packetizer(vtr, &vp);
+    int packetizer = g_bc.cfg.codec_mode ? rtcSetH265Packetizer(vtr, &vp) :
+                                            rtcSetH264Packetizer(vtr, &vp);
+    if (packetizer < 0 || rtcChainRtcpSrReporter(vtr) < 0 ||
+        rtcChainRtcpNackResponder(vtr, 64) < 0 || rtcChainPliHandler(vtr, on_pli) < 0 ||
+        rtcSetOpenCallback(vtr, on_video_open) < 0) {
+        bc_session_stop();
+        return -10;
     }
-    rtcChainRtcpSrReporter(vtr);
-    rtcChainRtcpNackResponder(vtr, 64); // Small LAN NACK window: fast recovery without replaying stale laggy frames
-    rtcChainPliHandler(vtr, on_pli);
-    rtcSetOpenCallback(vtr, on_video_open);
 
     // Only attach Audio Track if audio_enabled (avoids Safari A/V sync buffering!)
     if (g_bc.cfg.audio_enabled) {
@@ -1733,7 +2002,7 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
         memset(&ainit, 0, sizeof(ainit));
         ainit.direction = RTC_DIRECTION_SENDONLY;
         ainit.codec = RTC_CODEC_OPUS;
-        ainit.payloadType = 111;
+        ainit.payloadType = audio_pt;
         ainit.ssrc = 43;
         ainit.mid = "1";
         ainit.name = "bloodcast-audio";
@@ -1741,17 +2010,20 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
         ainit.trackId = "audio0";
 
         int atr = rtcAddTrackEx(pc, &ainit);
-        if (atr >= 0) {
+        if (atr < 0) { bc_session_stop(); return -11; }
+        {
             g_bc.audio_track = atr;
             rtcPacketizerInit ap;
             memset(&ap, 0, sizeof(ap));
             ap.ssrc = 43;
             ap.cname = "bloodcast-audio";
-            ap.payloadType = 111;
+            ap.payloadType = audio_pt;
             ap.clockRate = 48000;
-            rtcSetOpusPacketizer(atr, &ap);
-            rtcChainRtcpSrReporter(atr);
-            rtcSetOpenCallback(atr, on_audio_open);
+            if (rtcSetOpusPacketizer(atr, &ap) < 0 || rtcChainRtcpSrReporter(atr) < 0 ||
+                rtcSetOpenCallback(atr, on_audio_open) < 0) {
+                bc_session_stop();
+                return -12;
+            }
         }
     }
 
@@ -1776,7 +2048,7 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
     pthread_mutex_lock(&g_bc.sdp_lock);
     while (!g_bc.sdp_ready) {
         if (pthread_cond_timedwait(&g_bc.sdp_cond, &g_bc.sdp_lock, &ts) == ETIMEDOUT) {
-            rtcGetLocalDescription(pc, g_bc.local_sdp, (int)sizeof(g_bc.local_sdp));
+            if (rtcGetLocalDescription(pc, g_bc.local_sdp, sizeof(g_bc.local_sdp)) <= 0) g_bc.local_sdp[0] = 0;
             break;
         }
     }
@@ -1789,8 +2061,6 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
     memcpy(out_buf, g_bc.local_sdp, len);
     pthread_mutex_unlock(&g_bc.sdp_lock);
 
-    // Start capture & encode threads (clear any pending config_dirty so capture doesn't double-restart!)
-    atomic_store(&g_bc.config_dirty, false);
     g_bc.stream_start_t = now_sec();
     g_bc.stats_window_start = g_bc.stream_start_t;
     g_bc.stats_window_frames = 0;
@@ -1798,12 +2068,13 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
     atomic_store(&g_bc.frames_encoded, 0);
     atomic_store(&g_bc.frames_skipped, 0);
     atomic_store(&g_bc.bytes_sent, 0);
-    atomic_store(&g_bc.running, true);
+    if (!g_bc.running) { bc_session_stop(); return -8; }
 
     if (pthread_create(&g_bc.video_thread, NULL, video_loop, NULL) == 0) {
         g_bc.video_thread_started = true;
-    }
-    if (g_bc.cfg.audio_enabled && pthread_create(&g_bc.audio_thread, NULL, audio_loop, NULL) == 0) {
+    } else { bc_session_stop(); return -9; }
+    if (g_bc.cfg.audio_enabled) {
+        if (pthread_create(&g_bc.audio_thread, NULL, audio_loop, NULL) != 0) { bc_session_stop(); return -13; }
         g_bc.audio_thread_started = true;
     }
 
@@ -1820,10 +2091,21 @@ int32_t bc_is_connected(void) {
 
 int32_t bc_get_stats(uint8_t *out_buf, size_t out_cap) {
     if (!out_buf || out_cap < 128) return -1;
+    pthread_mutex_lock(&g_bc.lock);
+    char input[48] = "null";
+    if (g_bc.input_samples) snprintf(input, sizeof(input), "%.2f", g_bc.input_frame_ms);
+    char capture[48] = "null";
+    uint64_t latency = atomic_load(&g_bc.last_capture_us);
+    if (latency != UINT64_MAX) snprintf(capture, sizeof(capture), "%.2f", latency / 1000.0);
     int n = snprintf((char *)out_buf, out_cap,
         "{\"connected\":%s,\"zero_copy\":%s,\"encoder\":\"%s\",\"vaapi_device\":\"%s\","
         "\"fps\":%.1f,\"mbps\":%.2f,\"frames_encoded\":%llu,\"frames_skipped\":%llu,"
-        "\"capture_ms\":%.2f,\"encode_ms\":%.2f}",
+        "\"queue_ms\":%.2f,\"vpp_ms\":%.2f,\"send_ms\":%.2f,"
+        "\"width\":%d,\"height\":%d,\"refresh_hz\":%.2f,\"target\":%d,"
+        "\"input_frame_ms\":%s,\"input_samples\":%u,"
+        "\"repeated\":%llu,\"superseded\":%llu,\"receiver\":%s,"
+        "\"queue_mean_ms\":%.2f,\"vpp_mean_ms\":%.2f,\"work_p95_ms\":%.2f,"
+        "\"frames_captured\":%llu,\"capture_wait_ms\":%.2f,\"capture_ms\":%s,\"encode_ms\":%.2f}",
         atomic_load(&g_bc.peer_connected) ? "true" : "false",
         atomic_load(&g_bc.zero_copy_active) ? "true" : "false",
         g_bc.active_encoder[0] ? g_bc.active_encoder : "idle",
@@ -1832,9 +2114,35 @@ int32_t bc_get_stats(uint8_t *out_buf, size_t out_cap) {
         g_bc.measured_mbps,
         (unsigned long long)atomic_load(&g_bc.frames_encoded),
         (unsigned long long)atomic_load(&g_bc.frames_skipped),
-        (double)atomic_load(&g_bc.last_capture_us) / 1000.0,
+        (double)atomic_load(&g_bc.last_queue_us) / 1000.0,
+        (double)atomic_load(&g_bc.last_vpp_us) / 1000.0,
+        (double)atomic_load(&g_bc.last_send_us) / 1000.0,
+        g_bc.stream_width, g_bc.stream_height, g_bc.refresh_mhz / 1000.0, g_bc.cfg.fps,
+        input, g_bc.input_samples,
+        (unsigned long long)g_bc.repeated, (unsigned long long)g_bc.superseded,
+        g_bc.receiver[0] && now_sec() - g_bc.receiver_at < 4 ? g_bc.receiver : "null",
+        g_bc.queue_mean_ms, g_bc.vpp_mean_ms, g_bc.work_p95_ms,
+        (unsigned long long)atomic_load(&g_bc.frames_captured),
+        atomic_load(&g_bc.last_wait_us) / 1000.0, capture,
         (double)atomic_load(&g_bc.last_encode_us) / 1000.0
     );
+    pthread_mutex_unlock(&g_bc.lock);
     if (n < 0 || (size_t)n >= out_cap) return -1;
     return (int32_t)n;
+}
+
+int32_t bc_token(uint8_t *out, size_t size) {
+    unsigned char bytes[16];
+    if (size < 32 || getrandom(bytes, sizeof(bytes), 0) != sizeof(bytes)) return -1;
+    const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) {
+        out[i*2] = hex[bytes[i] >> 4];
+        out[i*2+1] = hex[bytes[i] & 15];
+    }
+    return 32;
+}
+
+int32_t bc_wait_read(int32_t fd, int32_t ms) {
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    return poll(&p, 1, ms);
 }

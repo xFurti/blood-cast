@@ -167,7 +167,7 @@ pub fn load_config() -> StreamConfig needs { std.sys.Env, std.sys.Fs } {
         let decoded = std.json.decode<StreamConfig>(text)?;
         sanitize_config(decoded)
     } catch {
-        _ => default_config(),
+        _ => sanitize_config(default_config()),
     }
 }
 
@@ -181,4 +181,16 @@ pub fn save_config(cfg: StreamConfig) needs { std.sys.Env, std.sys.Fs } {
     } catch {
         _ => {}
     }
+}
+
+pub fn valid_output_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 127u64 { return false; }
+    for i in 0u64..name.len() {
+        let c = name.byte(i);
+        if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+             (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8) {
+            return false;
+        }
+    }
+    true
 }

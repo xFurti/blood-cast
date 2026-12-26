@@ -8,6 +8,11 @@
 extern "C" {
 #endif
 
+void bc_input_area(double x, double y, double w, double h);
+int32_t bc_wait_read(int32_t fd, int32_t ms);
+int32_t bc_token(uint8_t *out, size_t size);
+int32_t bc_expired(void);
+
 // Lifecycle
 int32_t bc_init(void);
 void bc_shutdown(void);
