@@ -114,7 +114,7 @@ pub fn index_html() -> str {
     s.push("<div class='sec'><div class='sec-h'><svg viewBox='0 0 24 24'><polygon points='13 2 3 14 12 14 11 22 21 10 12 10 13 2'/></svg>Video, ProMotion &amp; Bitrate</div>");
     s.push("<div class='lbl' style='margin-top:0'>Frequenza (120 Hz ProMotion)</div>");
     s.push("<div class='seg' id='seg_fps'><button data-v='30'>30 FPS</button><button data-v='60' class='act'>60 FPS</button><button data-v='120'>120 FPS</button></div>");
-    s.push("<div class='row' style='margin-top:8px'><span>Bitrate Automatico (come Sunshine)</span><label class='sw'><input id='c_autobr' type='checkbox' checked><i></i></label></div>");
+    s.push("<div class='row' style='margin-top:8px'><span>Bitrate automatico</span><label class='sw'><input id='c_autobr' type='checkbox' checked><i></i></label></div>");
     s.push("<div class='row' style='display:block'><div style='display:flex;justify-content:space-between'><span>Bitrate target</span><b id='lbl_br' style='color:var(--accent2)'>15 Mbps</b></div><input id='c_br' type='range' min='4' max='50' value='15'></div>");
     s.push("<div class='row'><span>Codec</span><div class='seg' id='seg_codec' style='width:146px'><button data-v='h264' class='act'>H.264</button><button data-v='hevc'>HEVC</button></div></div>");
     s.push("<div class='row'><span>Encoder GPU</span><select id='c_enc'><option value='auto'>Auto (Intel iGPU ZC)</option><option value='vaapi'>Intel VA-API (Zero-Copy)</option><option value='nvenc'>NVIDIA NVENC</option><option value='x264'>CPU x264</option></select></div>");
