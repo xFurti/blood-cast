@@ -1,0 +1,117 @@
+namespace blood_cast;
+
+pub shareable extern service CastEngine {
+    fn bc_init() -> i32 = "bc_init";
+    fn bc_shutdown() = "bc_shutdown";
+    fn bc_detect_encoders(mut out_buf: [u8]) -> i32 = "bc_detect_encoders";
+    fn bc_session_configure(
+        monitor_name: std.ffi.CStr,
+        width: i32,
+        height: i32,
+        fps: i32,
+        bitrate_kbps: i32,
+        codec_mode: i32,
+        encoder_mode: i32,
+        damage_only: i32,
+        audio_enabled: i32,
+        audio_bitrate_kbps: i32,
+        input_mode: i32,
+    ) -> i32 = "bc_session_configure";
+    fn bc_webrtc_offer(offer_sdp: std.ffi.CStr, mut out_buf: [u8]) -> i32 = "bc_webrtc_offer";
+    fn bc_session_stop() = "bc_session_stop";
+    fn bc_request_keyframe() = "bc_request_keyframe";
+    fn bc_inject_input(event_json: std.ffi.CStr) -> i32 = "bc_inject_input";
+    fn bc_get_stats(mut out_buf: [u8]) -> i32 = "bc_get_stats";
+    fn bc_is_connected() -> i32 = "bc_is_connected";
+}
+
+pub fn engine_init() -> i32 needs { CastEngine } {
+    CastEngine.bc_init()
+}
+
+pub fn engine_shutdown() needs { CastEngine } {
+    CastEngine.bc_shutdown()
+}
+
+pub fn engine_detect_encoders() -> str needs { CastEngine } {
+    let buf = Vec.filled<u8>(1024u64, 0u8);
+    let n = CastEngine.bc_detect_encoders(mut buf.items.slice_mut(0u64, 1024u64));
+    if n <= 0i32 {
+        return "{\"error\":\"detect_failed\"}";
+    }
+    let len = n.to_u64();
+    try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..len])?
+    } catch {
+        _ => "{\"error\":\"utf8\"}"
+    }
+}
+
+pub fn engine_configure(cfg: StreamConfig) -> i32 needs { CastEngine } {
+    provide { std.mem.Arena } {
+        let mon_c = try { std.ffi.CStr.from_str(cfg.monitor_name)? } catch { _ => c"IPHONE-EXT" };
+        CastEngine.bc_session_configure(
+            mon_c,
+            cfg.width.to_i32(),
+            cfg.height.to_i32(),
+            cfg.fps.to_i32(),
+            cfg.bitrate_kbps.to_i32(),
+            codec_code(cfg.codec),
+            encoder_code(cfg.encoder),
+            if cfg.damage_only { 1i32 } else { 0i32 },
+            if cfg.audio_enabled { 1i32 } else { 0i32 },
+            cfg.audio_bitrate_kbps.to_i32(),
+            input_mode_code(cfg.input_mode),
+        )
+    }
+}
+
+pub fn engine_webrtc_offer(offer_sdp: str) -> Option<str> needs { CastEngine } {
+    provide { std.mem.Arena } {
+        let sdp_c = try { std.ffi.CStr.from_str(offer_sdp)? } catch { _ => return .None };
+        let buf = Vec.filled<u8>(65536u64, 0u8);
+        let n = CastEngine.bc_webrtc_offer(sdp_c, mut buf.items.slice_mut(0u64, 65536u64));
+        if n <= 0i32 {
+            return .None;
+        }
+        let len = n.to_u64();
+        try {
+            .Some(std.text.from_utf8_slice(buf.view_of()[0u64..len])?)
+        } catch {
+            _ => .None
+        }
+    }
+}
+
+pub fn engine_stop() needs { CastEngine } {
+    CastEngine.bc_session_stop()
+}
+
+pub fn engine_request_keyframe() needs { CastEngine } {
+    CastEngine.bc_request_keyframe()
+}
+
+pub fn engine_inject_input(event_json: str) -> i32 needs { CastEngine } {
+    provide { std.mem.Arena } {
+        let ev_c = try { std.ffi.CStr.from_str(event_json)? } catch { _ => return -1i32 };
+        CastEngine.bc_inject_input(ev_c)
+    }
+}
+
+pub fn engine_get_stats() -> str needs { CastEngine } {
+    let buf = Vec.filled<u8>(2048u64, 0u8);
+    let n = CastEngine.bc_get_stats(mut buf.items.slice_mut(0u64, 2048u64));
+    if n <= 0i32 {
+        return "{\"connected\":false,\"encoder\":\"idle\",\"fps\":0,\"mbps\":0}";
+    }
+    let len = n.to_u64();
+    try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..len])?
+    } catch {
+        _ => "{\"connected\":false,\"encoder\":\"idle\",\"fps\":0,\"mbps\":0}"
+    }
+}
+
+pub fn engine_is_connected() -> bool needs { CastEngine } {
+    CastEngine.bc_is_connected() != 0i32
+}

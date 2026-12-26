@@ -1,0 +1,297 @@
+namespace blood_cast;
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub token: str
+    pub body: str
+}
+
+@derive(std.Json)
+pub struct PinAuthReq {
+    pub pin: str = ""
+}
+
+@derive(std.Json)
+pub struct OfferReq {
+    pub sdp: str = ""
+}
+
+@derive(std.Json)
+pub struct OfferResp {
+    pub sdp: str
+    pub r#type: str = "answer"
+}
+
+pub struct ServerState {
+    pub cfg: StreamConfig
+    pub pin: str
+    pub auth_required: bool
+    pub session_token: str
+    pub virtual_monitor_active: bool
+}
+
+pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
+    let header_end = match try { raw.find("\r\n\r\n")? } {
+        .Ok(idx) => idx,
+        .Err(_) => return .None,
+    };
+    let head: str = raw[0u64..header_end].clone();
+    let body_start = header_end + 4u64;
+    let body: str = if body_start < raw.len() { raw[body_start..raw.len()].clone() } else { "" };
+
+    let lines = head.lines();
+    if lines.is_empty() {
+        return .None;
+    }
+    let parts = lines[0u64].split(" ");
+    if parts.len() < 2u64 {
+        return .None;
+    }
+    let method = parts[0u64].trim();
+    let full_path = parts[1u64].trim();
+    let path = match try { full_path.find("?")? } {
+        .Ok(q) => full_path[0u64..q].clone(),
+        .Err(_) => full_path,
+    };
+
+    let token = "";
+    let i: u64 = 1u64;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("X-BloodCast-Token:") || line.starts_with("x-bloodcast-token:") {
+            if line.len() > 18u64 {
+                token = line[18u64..line.len()].trim();
+            }
+        }
+        i = i + 1u64;
+    }
+
+    .Some(HttpRequest {
+        method: method,
+        path: path,
+        token: token,
+        body: body,
+    })
+}
+
+pub fn build_http_response(status: str, content_type: str, body: str) -> std.bytes.Bytes {
+    let body_bytes = std.bytes.of_str(body);
+    let len = body_bytes.len();
+    let out = std.bytes.Bytes.with_capacity(len + 256u64);
+    out.push_str("HTTP/1.1 ");
+    out.push_str(status);
+    out.push_str("\r\nContent-Type: ");
+    out.push_str(content_type);
+    out.push_str("\r\nContent-Length: ");
+    out.push_u64(len);
+    out.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+    out.push_bytes(body_bytes.view_of());
+    out
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = "";
+    let i: u64 = 0u64;
+    while i < s.len() {
+        let b = s.byte(i);
+        if b == 34u8 {
+            out.push("\\\"");
+        } else if b == 92u8 {
+            out.push("\\\\");
+        } else if b == 10u8 {
+            out.push("\\n");
+        } else if b == 13u8 {
+            out.push("\\r");
+        } else {
+            let next = i + 1u64;
+            if s.is_char_boundary(i) && s.is_char_boundary(next) {
+                out.push(s[i..next]);
+            }
+        }
+        i = i + 1u64;
+    }
+    out
+}
+
+fn read_full_http(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64);
+    let content_len: u64 = 0u64;
+    let header_end: Option<u64> = .None;
+
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64);
+        let n = match try { std.sys.Net.recv(fd, mut chunk)? } {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        };
+        if n == 0u64 {
+            break;
+        }
+        buf.push_bytes(chunk.view_of());
+        if buf.len() > 262144u64 {
+            break;
+        }
+        let s = match try { buf.to_str()? } {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        };
+        if header_end.is_none() {
+            match try { s.find("\r\n\r\n")? } {
+                .Ok(idx) => {
+                    header_end = .Some(idx);
+                    // Parse Content-Length if present
+                    let head = s[0u64..idx];
+                    for line in head.lines() {
+                        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+                            if line.len() > 15u64 {
+                                let num_s = line[15u64..line.len()].trim();
+                                content_len = try { std.num.parse_u64(num_s)? } catch { _ => 0u64 };
+                            }
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        match header_end {
+            .Some(hend) => {
+                if buf.len() >= hend + 4u64 + content_len {
+                    return .Some(s);
+                }
+            }
+            .None => {}
+        }
+    }
+    match try { buf.to_str()? } {
+        .Ok(v) => if v.is_empty() { .None } else { .Some(v) },
+        .Err(_) => .None,
+    }
+}
+
+fn check_auth(req: HttpRequest, st: ServerState) -> bool {
+    if !st.auth_required {
+        true
+    } else {
+        req.token == st.session_token
+    }
+}
+
+fn handle_client(
+    move fd: std.os.Fd,
+    mut st: ServerState,
+) needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Unix, CastEngine } {
+    defer std.sys.Net.close_quiet(move fd);
+    let raw = match read_full_http(fd) {
+        .Some(r) => r,
+        .None => return,
+    };
+    let req = match parse_http_request(raw) {
+        .Some(r) => r,
+        .None => return,
+    };
+
+    let resp = if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        build_http_response("200 OK", "text/html; charset=utf-8", index_html())
+    } else if req.method == "GET" && req.path == "/manifest.json" {
+        build_http_response("200 OK", "application/manifest+json", manifest_json())
+    } else if req.method == "GET" && req.path == "/icon.svg" {
+        build_http_response("200 OK", "image/svg+xml", icon_svg())
+    } else if req.method == "POST" && req.path == "/api/auth" {
+        let auth_req = match try { std.json.decode<PinAuthReq>(req.body)? } {
+            .Ok(v) => v,
+            .Err(_) => PinAuthReq {},
+        };
+        if !st.auth_required || auth_req.pin == st.pin {
+            build_http_response("200 OK", "application/json", "{\"token\":\"${st.session_token}\"}")
+        } else {
+            build_http_response("401 Unauthorized", "application/json", "{\"error\":\"invalid_pin\"}")
+        }
+    } else if req.method == "GET" && req.path == "/api/info" {
+        let monitors = list_monitors_json();
+        let encoders = engine_detect_encoders();
+        let auth_s = if st.auth_required { "true" } else { "false" };
+        let body = "{\"auth_required\":${auth_s},\"monitors\":${monitors},\"encoders\":${encoders}}";
+        build_http_response("200 OK", "application/json", body)
+    } else if !check_auth(req, st) {
+        build_http_response("401 Unauthorized", "application/json", "{\"error\":\"unauthorized\"}")
+    } else if req.method == "GET" && req.path == "/api/config" {
+        build_http_response("200 OK", "application/json", std.json.encode<StreamConfig>(st.cfg))
+    } else if req.method == "POST" && req.path == "/api/config" {
+        let decoded = match try { std.json.decode<StreamConfig>(req.body)? } {
+            .Ok(v) => sanitize_config(v),
+            .Err(_) => {
+                let err_resp = build_http_response("400 Bad Request", "application/json", "{\"error\":\"bad_json\"}");
+                let _ = try { std.sys.Net.send(fd, err_resp.view_of())? };
+                return;
+            }
+        };
+        st.cfg = decoded.clone();
+        save_config(decoded.clone());
+        let _ = engine_configure(decoded.clone());
+        if decoded.monitor_mode == "virtual" {
+            let _ = apply_virtual_monitor(decoded.clone());
+            st.virtual_monitor_active = true;
+        }
+        build_http_response("200 OK", "application/json", std.json.encode<StreamConfig>(decoded))
+    } else if req.method == "POST" && req.path == "/api/webrtc/offer" {
+        let offer = match try { std.json.decode<OfferReq>(req.body)? } {
+            .Ok(v) => v,
+            .Err(_) => {
+                let err_resp = build_http_response("400 Bad Request", "application/json", "{\"error\":\"bad_offer\"}");
+                let _ = try { std.sys.Net.send(fd, err_resp.view_of())? };
+                return;
+            }
+        };
+        if st.cfg.monitor_mode == "virtual" {
+            let _ = apply_virtual_monitor(st.cfg);
+            st.virtual_monitor_active = true;
+        }
+        let _ = engine_configure(st.cfg);
+        match engine_webrtc_offer(offer.sdp) {
+            .Some(ans_sdp) => {
+                let resp_obj = OfferResp { sdp: ans_sdp, r#type: "answer" };
+                build_http_response("200 OK", "application/json", std.json.encode<OfferResp>(resp_obj))
+            }
+            .None => {
+                build_http_response("500 Internal Server Error", "application/json", "{\"error\":\"webrtc_offer_failed\"}")
+            }
+        }
+    } else if req.method == "POST" && req.path == "/api/webrtc/stop" {
+        engine_stop();
+        if st.cfg.auto_remove_monitor && st.cfg.monitor_mode == "virtual" && st.virtual_monitor_active {
+            st.virtual_monitor_active = false;
+            let _ = remove_virtual_monitor(st.cfg.monitor_name);
+        }
+        build_http_response("200 OK", "application/json", "{\"ok\":true}")
+    } else if req.method == "POST" && req.path == "/api/keyframe" {
+        engine_request_keyframe();
+        build_http_response("200 OK", "application/json", "{\"ok\":true}")
+    } else if req.method == "GET" && req.path == "/api/stats" {
+        build_http_response("200 OK", "application/json", engine_get_stats())
+    } else {
+        build_http_response("404 Not Found", "application/json", "{\"error\":\"not_found\"}")
+    };
+
+    let _ = try { std.sys.Net.send(fd, resp.view_of())? };
+}
+
+pub fn serve_http(
+    port: u16,
+    mut st: ServerState,
+) needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Unix, CastEngine } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.UNSPECIFIED,
+        port: port,
+    };
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?;
+    defer std.sys.Net.close_quiet(move listener);
+
+    while true {
+        let client_fd = match try { std.sys.Net.accept(listener)? } {
+            .Ok(fd) => fd,
+            .Err(_) => continue,
+        };
+        handle_client(move client_fd, mut st);
+    }
+}

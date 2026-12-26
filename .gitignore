@@ -1,0 +1,5 @@
+blood-cast
+*.o
+*.a
+*.so
+.blood-cache/

@@ -1,0 +1,180 @@
+namespace blood_cast;
+
+/// Full streaming configuration mirroring Sunshine/Moonlight controls,
+/// tailored for Hyprland virtual display + iPhone 13 Pro Max PWA.
+@derive(std.Json, std.Eq, std.Show)
+pub struct StreamConfig {
+    /// "virtual" (create Hyprland headless monitor) or "mirror" (capture existing output)
+    pub monitor_mode: str = "virtual"
+    /// Target monitor name (virtual name like "IPHONE-EXT" or real output like "eDP-1")
+    pub monitor_name: str = "IPHONE-EXT"
+    /// Virtual monitor placement relative to primary: "right", "left", "above", "below"
+    pub position: str = "right"
+    /// Capture/virtual display width in pixels (iPhone 13 Pro Max 19.5:9 default: 1920x888)
+    pub width: u64 = 1920
+    /// Capture/virtual display height in pixels
+    pub height: u64 = 888
+    /// Hyprland HiDPI scale factor (1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
+    pub scale: f64 = 1.5
+    /// Target frame rate (30, 60, 120)
+    pub fps: u64 = 60
+    /// Automatically compute optimal bitrate from resolution, FPS, and codec (like Sunshine/Moonlight)
+    pub auto_bitrate: bool = true
+    /// Video bitrate in kbps (2000 .. 50000)
+    pub bitrate_kbps: u64 = 15000
+    /// Video codec: "h264" or "hevc"
+    pub codec: str = "h264"
+    /// Encoder backend: "auto" (Intel VA-API -> NVENC -> x264), "vaapi", "nvenc", "x264"
+    pub encoder: str = "auto"
+    /// Power saver: reduce to 30fps after 1s of zero changes (keeps Safari decoder locked)
+    pub damage_only: bool = false
+    /// Stream desktop audio via PipeWire/Pulse -> Opus (disabled by default for zero A/V sync delay)
+    pub audio_enabled: bool = false
+    /// Opus audio bitrate in kbps
+    pub audio_bitrate_kbps: u64 = 128
+    /// Input mode: "touch" (direct), "trackpad" (relative), "view" (view-only)
+    pub input_mode: str = "touch"
+    /// Show live FPS/Mbps/latency HUD on iPhone
+    pub show_stats: bool = false
+    /// Automatically remove virtual monitor when iPhone disconnects
+    pub auto_remove_monitor: bool = true
+}
+
+pub fn default_config() -> StreamConfig {
+    StreamConfig {}
+}
+
+/// Computes Sunshine/Moonlight-style recommended bitrate (kbps) from resolution, FPS, and codec.
+pub fn recommended_bitrate_kbps(width: u64, height: u64, fps: u64, codec: str) -> u64 {
+    // Baseline: 1920x888 @ 60fps = 102,297,600 px/s -> 15,000 kbps H.264
+    let px_per_sec = width * height * fps;
+    let base_kbps = (px_per_sec * 15000u64) / 102297600u64;
+    let adjusted = if codec == "hevc" {
+        (base_kbps * 75u64) / 100u64
+    } else {
+        base_kbps
+    };
+    // Round to nearest 1000 kbps (1 Mbps) and clamp to 4..50 Mbps
+    let rounded = ((adjusted + 500u64) / 1000u64) * 1000u64;
+    std.num.clamp(rounded, 4000u64, 50000u64)
+}
+
+pub fn sanitize_config(cfg: StreamConfig) -> StreamConfig {
+    let w = std.num.clamp(cfg.width, 640u64, 3840u64);
+    let h = std.num.clamp(cfg.height, 360u64, 2160u64);
+    // Video encoders require even dimensions
+    w = (w / 2u64) * 2u64;
+    h = (h / 2u64) * 2u64;
+
+    let fps = std.num.clamp(cfg.fps, 15u64, 120u64);
+    let codec = if cfg.codec == "hevc" { "hevc" } else { "h264" };
+    let bitrate = if cfg.auto_bitrate {
+        recommended_bitrate_kbps(w, h, fps, codec)
+    } else {
+        std.num.clamp(cfg.bitrate_kbps, 2000u64, 50000u64)
+    };
+    let audio_br = std.num.clamp(cfg.audio_bitrate_kbps, 32u64, 320u64);
+    let scale = if cfg.scale < 0.5 { 1.0 } else if cfg.scale > 3.0 { 3.0 } else { cfg.scale };
+
+    let monitor_mode = if cfg.monitor_mode == "mirror" { "mirror" } else { "virtual" };
+    let monitor_name = if cfg.monitor_name.trim().is_empty() { "IPHONE-EXT" } else { cfg.monitor_name.trim() };
+    let position = if cfg.position == "left" || cfg.position == "above" || cfg.position == "below" {
+        cfg.position.clone()
+    } else {
+        "right"
+    };
+    let encoder = if cfg.encoder == "vaapi" || cfg.encoder == "nvenc" || cfg.encoder == "x264" {
+        cfg.encoder.clone()
+    } else {
+        "auto"
+    };
+    let input_mode = if cfg.input_mode == "trackpad" || cfg.input_mode == "view" {
+        cfg.input_mode.clone()
+    } else {
+        "touch"
+    };
+
+    StreamConfig {
+        monitor_mode: monitor_mode,
+        monitor_name: monitor_name,
+        position: position,
+        width: w,
+        height: h,
+        scale: scale,
+        fps: fps,
+        auto_bitrate: cfg.auto_bitrate,
+        bitrate_kbps: bitrate,
+        codec: codec,
+        encoder: encoder,
+        damage_only: cfg.damage_only,
+        audio_enabled: cfg.audio_enabled,
+        audio_bitrate_kbps: audio_br,
+        input_mode: input_mode,
+        show_stats: cfg.show_stats,
+        auto_remove_monitor: cfg.auto_remove_monitor,
+    }
+}
+
+pub fn codec_code(codec: str) -> i32 {
+    if codec == "hevc" { 1i32 } else { 0i32 }
+}
+
+pub fn encoder_code(encoder: str) -> i32 {
+    if encoder == "vaapi" {
+        1i32
+    } else if encoder == "nvenc" {
+        2i32
+    } else if encoder == "x264" {
+        3i32
+    } else {
+        0i32
+    }
+}
+
+pub fn input_mode_code(mode: str) -> i32 {
+    if mode == "trackpad" {
+        1i32
+    } else if mode == "view" {
+        2i32
+    } else {
+        0i32
+    }
+}
+
+pub fn config_file_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(dir) => {
+            if !dir.is_empty() {
+                return std.path.join(dir, "blood-cast/config.json");
+            }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => std.path.join(home, ".config/blood-cast/config.json"),
+        .None => "/tmp/blood-cast-config.json",
+    }
+}
+
+pub fn load_config() -> StreamConfig needs { std.sys.Env, std.sys.Fs } {
+    let path = config_file_path();
+    try {
+        let text = std.sys.Fs.read_text(path)?;
+        let decoded = std.json.decode<StreamConfig>(text)?;
+        sanitize_config(decoded)
+    } catch {
+        _ => default_config(),
+    }
+}
+
+pub fn save_config(cfg: StreamConfig) needs { std.sys.Env, std.sys.Fs } {
+    let path = config_file_path();
+    try {
+        let parent = std.path.parent(path)?;
+        std.sys.Fs.make_dir_all(parent)?;
+        let json = std.json.encode<StreamConfig>(cfg);
+        std.sys.write_text(path, json)?;
+    } catch {
+        _ => {}
+    }
+}

@@ -1,0 +1,105 @@
+namespace blood_cast;
+
+fn print_help() needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "BloodCast — Ultra-lightweight second display & screen streamer for Hyprland + iPhone\n\n"
+        ).view_of())?;
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "Usage: blood-cast [options]\n"
+        ).view_of())?;
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "  --port <PORT>          HTTP port to listen on (default: 8080)\n"
+        ).view_of())?;
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "  --pin <PIN>            Pairing PIN (default: 4829)\n"
+        ).view_of())?;
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "  --no-auth              Disable PIN requirement on LAN\n"
+        ).view_of())?;
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "  --encoder <MODE>       auto | vaapi | nvenc | x264\n"
+        ).view_of())?;
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "  --help                 Show this help\n"
+        ).view_of())?;
+    };
+}
+
+fn pick_lan_ip() -> str needs { std.sys.Net } {
+    let addrs = match try { std.sys.Net.local_addrs()? } {
+        .Ok(v) => v,
+        .Err(_) => return "127.0.0.1",
+    };
+    for ip in addrs {
+        let s = std.text.show(ip);
+        if !s.starts_with("127.") && !s.starts_with("169.254.") {
+            return s;
+        }
+    }
+    "127.0.0.1"
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, CastEngine } {
+        let args = std.os.args();
+        let port: u16 = 8080u16;
+        let pin: str = "4829";
+        let auth_required: bool = true;
+        let encoder_override: Option<str> = .None;
+
+        let i: u64 = 0u64;
+        while i < args.len() {
+            let a = args[i];
+            if a == "--help" || a == "-h" {
+                print_help();
+                return;
+            } else if a == "--no-auth" {
+                auth_required = false;
+            } else if a == "--port" && i + 1u64 < args.len() {
+                i = i + 1u64;
+                let p = try { std.num.parse_u64(args[i])? } catch { _ => 0u64 };
+                if p > 0u64 && p <= 65535u64 {
+                    port = p.to_u16();
+                }
+            } else if a == "--pin" && i + 1u64 < args.len() {
+                i = i + 1u64;
+                pin = args[i].clone();
+            } else if a == "--encoder" && i + 1u64 < args.len() {
+                i = i + 1u64;
+                encoder_override = .Some(args[i].clone());
+            }
+            i = i + 1u64;
+        }
+
+        let _ = engine_init();
+        defer engine_shutdown();
+
+        let cfg = load_config();
+        match encoder_override {
+            .Some(enc) => {
+                cfg.encoder = enc;
+                cfg = sanitize_config(cfg);
+            }
+            .None => {}
+        }
+        let _ = engine_configure(cfg.clone());
+
+        let lan_ip = pick_lan_ip();
+        let encoders = engine_detect_encoders();
+        let auth_line = if auth_required { "PIN: ${pin}" } else { "PIN: disabilitato (--no-auth)" };
+
+        let banner = "\n========================================\n  BloodCast — Secondo Schermo Hyprland\n========================================\n  Apri su iPhone Safari:\n    http://${lan_ip}:${port}\n  (Condividi -> Aggiungi a Home per PWA fullscreen)\n\n  ${auth_line}\n  Encoder rilevati: ${encoders}\n  Monitor virtuale: ${cfg.monitor_name} (${cfg.width}x${cfg.height}@${cfg.fps}, ${cfg.position})\n========================================\n\n";
+        std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())?;
+
+        let state = ServerState {
+            cfg: cfg,
+            pin: pin,
+            auth_required: auth_required,
+            session_token: "bc-tok-${pin}-live",
+            virtual_monitor_active: false,
+        };
+
+        serve_http(port, mut state)?;
+    }
+}

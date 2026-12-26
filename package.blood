@@ -1,0 +1,35 @@
+Package {
+    name: "blood_cast"
+    version: "0.1.0"
+    entry: "blood_cast.main"
+    ffi: Ffi {
+        symbols: ["bc_*"]
+        linux: Link {
+            c_sources: [
+                "csrc/bc_engine.c",
+                "csrc/proto/linux-dmabuf-v1-protocol.c",
+                "csrc/proto/ext-foreign-toplevel-list-v1-protocol.c",
+                "csrc/proto/ext-image-capture-source-v1-protocol.c",
+                "csrc/proto/ext-image-copy-capture-v1-protocol.c",
+            ]
+            include_dirs: ["csrc", "csrc/proto"]
+            c_flags: ["-O2", "-D_GNU_SOURCE"]
+            libs: [
+                "datachannel",
+                "avcodec",
+                "avutil",
+                "swscale",
+                "wayland-client",
+                "gbm",
+                "drm",
+                "va",
+                "va-drm",
+                "pulse-simple",
+                "pulse",
+                "opus",
+                "pthread",
+                "m",
+            ]
+        }
+    }
+}
