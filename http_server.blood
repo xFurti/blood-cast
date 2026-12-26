@@ -226,13 +226,20 @@ fn handle_client(
                 return;
             }
         };
+        // Stop active capture/encode BEFORE changing Hyprland monitor or config (zero race conditions!)
+        engine_stop();
+        let prev_mon = st.cfg.monitor_name.clone();
+        let was_virtual = st.virtual_monitor_active;
         st.cfg = decoded.clone();
         save_config(decoded.clone());
-        let _ = engine_configure(decoded.clone());
         if decoded.monitor_mode == "virtual" {
             let _ = apply_virtual_monitor(decoded.clone());
             st.virtual_monitor_active = true;
+        } else if was_virtual {
+            let _ = remove_virtual_monitor(prev_mon);
+            st.virtual_monitor_active = false;
         }
+        let _ = engine_configure(decoded.clone());
         build_http_response("200 OK", "application/json", std.json.encode<StreamConfig>(decoded))
     } else if req.method == "POST" && req.path == "/api/webrtc/offer" {
         let offer = match try { std.json.decode<OfferReq>(req.body)? } {
