@@ -120,3 +120,11 @@ test "defaults retain Intel zero copy and HEVC remains opt in" {
     assert(c.zero_copy && c.codec == "h264");
     assert(c.bitrate_kbps == 12000u64);
 }
+
+test "terminal language defaults to English outside Italian locales" {
+    assert(italian_locale("it_IT.UTF-8"));
+    assert(italian_locale("it-CH"));
+    assert(!italian_locale("en_US.UTF-8"));
+    assert(!italian_locale("C"));
+    assert(!italian_locale(""));
+}

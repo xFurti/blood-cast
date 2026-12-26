@@ -1,29 +1,25 @@
 namespace blood_cast;
 
-fn print_help() needs { std.sys.Stdio } {
-    let _ = try {
-        std.sys.Stdio.write_out(std.bytes.of_str(
-            "BloodCast — Ultra-lightweight second display & screen streamer for Hyprland + iPhone\n\n"
-        ).view_of())?;
-        std.sys.Stdio.write_out(std.bytes.of_str(
-            "Usage: blood-cast [options]\n"
-        ).view_of())?;
-        std.sys.Stdio.write_out(std.bytes.of_str(
-            "  --port <PORT>          HTTP port to listen on (default: 8080)\n"
-        ).view_of())?;
-        std.sys.Stdio.write_out(std.bytes.of_str(
-            "  --pin <PIN>            Pairing PIN (default: random six digits)\n"
-        ).view_of())?;
-        std.sys.Stdio.write_out(std.bytes.of_str(
-            "  --no-auth              Disable PIN requirement on LAN\n"
-        ).view_of())?;
-        std.sys.Stdio.write_out(std.bytes.of_str(
-            "  --encoder <MODE>       auto | vaapi | nvenc | x264\n"
-        ).view_of())?;
-        std.sys.Stdio.write_out(std.bytes.of_str(
-            "  --help                 Show this help\n"
-        ).view_of())?;
+pub fn italian_locale(locale: str) -> bool {
+    locale == "it" || locale.starts_with("it_") || locale.starts_with("it-") || locale.starts_with("it.")
+}
+
+fn terminal_italian() -> bool needs { std.sys.Env } {
+    let all = try { std.os.env("LC_ALL")? } catch { _ => "" };
+    if !all.is_empty() { return italian_locale(all); }
+    let messages = try { std.os.env("LC_MESSAGES")? } catch { _ => "" };
+    if !messages.is_empty() { return italian_locale(messages); }
+    let lang = try { std.os.env("LANG")? } catch { _ => "" };
+    italian_locale(lang)
+}
+
+fn print_help(it: bool) needs { std.sys.Stdio } {
+    let help = if it {
+        "BloodCast — Secondo schermo wireless per Hyprland e iPhone\n\nUso: blood-cast [opzioni]\n  --port <PORT>          Porta HTTP (predefinita 8080)\n  --pin <PIN>            PIN da 1 a 8 cifre (predefinito casuale a 6 cifre)\n  --no-auth              Disattiva il PIN sulla rete locale\n  --encoder <MODE>       auto | vaapi | nvenc | x264\n  --help                 Mostra questa guida\n"
+    } else {
+        "BloodCast — Wireless second display for Hyprland and iPhone\n\nUsage: blood-cast [options]\n  --port <PORT>          HTTP port (default 8080)\n  --pin <PIN>            Pairing PIN, 1–8 digits (default six random digits)\n  --no-auth              Disable PIN requirement on LAN\n  --encoder <MODE>       auto | vaapi | nvenc | x264\n  --help                 Show this help\n"
     };
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(help).view_of())? };
 }
 
 fn pick_lan_ip() -> str needs { std.sys.Net } {
@@ -52,6 +48,7 @@ pub fn valid_pin(pin: str) -> bool {
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks, CastEngine } {
         let args = std.os.args();
+        let it = terminal_italian();
         let port: u16 = 8080u16;
         let pin: str = "";
         let auth_required: bool = true;
@@ -61,7 +58,7 @@ pub fn main() fails { std.sys.IoError } {
         while i < args.len() {
             let a = args[i];
             if a == "--help" || a == "-h" {
-                print_help();
+                print_help(it);
                 return;
             } else if a == "--no-auth" {
                 auth_required = false;
@@ -73,7 +70,7 @@ pub fn main() fails { std.sys.IoError } {
                 }
             } else if a == "--pin" {
                 if i + 1u64 >= args.len() || !valid_pin(args[i + 1u64]) {
-                    std.sys.Stdio.write_out(std.bytes.of_str("--pin richiede da 1 a 8 cifre.\n").view_of())?;
+                    std.sys.Stdio.write_out(std.bytes.of_str(if it { "--pin richiede da 1 a 8 cifre.\n" } else { "--pin requires 1 to 8 digits.\n" }).view_of())?;
                     return;
                 }
                 i = i + 1u64;
@@ -88,7 +85,7 @@ pub fn main() fails { std.sys.IoError } {
         if auth_required && pin.is_empty() {
             let value = CastEngine.bc_pairing_pin();
             if value < 0i32 {
-                std.sys.Stdio.write_out(std.bytes.of_str("Impossibile generare il PIN.\n").view_of())?;
+                std.sys.Stdio.write_out(std.bytes.of_str(if it { "Impossibile generare il PIN.\n" } else { "Could not generate the PIN.\n" }).view_of())?;
                 return;
             }
             pin = "${value}";
@@ -108,9 +105,13 @@ pub fn main() fails { std.sys.IoError } {
 
         let lan_ip = pick_lan_ip();
         let encoders = engine_detect_encoders();
-        let auth_line = if auth_required { "PIN: ${pin}" } else { "PIN: disabilitato (--no-auth)" };
+        let auth_line = if auth_required { "PIN: ${pin}" } else if it { "PIN: disabilitato (--no-auth)" } else { "PIN: disabled (--no-auth)" };
 
-        let banner = "\n========================================\n  BloodCast — Secondo Schermo Hyprland\n========================================\n  Apri su iPhone Safari:\n    http://${lan_ip}:${port}\n  (Condividi -> Aggiungi a Home per PWA fullscreen)\n\n  ${auth_line}\n  Encoder rilevati: ${encoders}\n  Monitor virtuale: ${cfg.monitor_name} (${cfg.width}x${cfg.height}@${cfg.fps}, ${cfg.position})\n========================================\n\n";
+        let banner = if it {
+            "\n========================================\n  BloodCast — Secondo Schermo Hyprland\n========================================\n  Apri su iPhone Safari:\n    http://${lan_ip}:${port}\n  (Condividi -> Aggiungi a Home per PWA fullscreen)\n\n  ${auth_line}\n  Encoder rilevati: ${encoders}\n  Monitor virtuale: ${cfg.monitor_name} (${cfg.width}x${cfg.height}@${cfg.fps}, ${cfg.position})\n========================================\n\n"
+        } else {
+            "\n========================================\n  BloodCast — Hyprland second display\n========================================\n  Open in Safari on your iPhone:\n    http://${lan_ip}:${port}\n  (Share -> Add to Home Screen for full screen)\n\n  ${auth_line}\n  Detected encoders: ${encoders}\n  Virtual display: ${cfg.monitor_name} (${cfg.width}x${cfg.height}@${cfg.fps}, ${cfg.position})\n========================================\n\n"
+        };
         std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())?;
 
         let .Some(secret) = session_secret() else { return };

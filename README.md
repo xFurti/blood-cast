@@ -23,11 +23,11 @@ blood check && blood test && blood build blood_cast.main -o ./blood-cast
 ```
 
 1. Connect the phone to the same trusted Wi-Fi network. Open the LAN URL printed in the terminal.
-2. Enter the displayed PIN. Tap the settings icon to pick a display profile, or **Connetti Schermo** to start with the saved settings.
-3. Move a window onto `IPHONE-EXT`. Open **Controlli** to change the screen position, scale, codec, input mode or bitrate. Tap **Applica Impostazioni** to reconnect.
-4. In Safari, use **Share → Add to Home Screen** for a standalone shortcut. Tap **Disconnetti** to stop.
+2. Enter the displayed PIN. Tap the settings icon to pick a display profile, or **Connect display** to start with the saved settings.
+3. Move a window onto `IPHONE-EXT`. Open **Controls** to change the screen position, scale, codec, input mode or bitrate. Tap **Apply settings** to reconnect.
+4. In Safari, use **Share → Add to Home Screen** for a standalone shortcut. Tap **Disconnect** to stop.
 
-The interface is in Italian. The previews below show the pairing screen and controls in a mobile Chromium viewport.
+BloodCast supports **English and Italian**. It starts in Italian for Italian browser locales and English otherwise. Use **Language** on the pairing screen or in **Controls** to switch immediately, even during a stream. The preference is saved locally when browser storage is available. The terminal follows the host locale (LC_ALL, LC_MESSAGES, then LANG). The previews below show the English interface in a mobile Chromium viewport.
 
 <p align="center">
   <img src="docs/pairing.png" width="216" alt="PIN entry on the portrait pairing screen">
@@ -42,11 +42,11 @@ The interface is in Italian. The previews below show the pairing screen and cont
 
 | Profile | Output | Scale | H.264 auto target | Best starting point |
 |---|---|---|---|---|
-| Bilanciato 60 | 1920 × 888 at 60 Hz | 1× | 12 Mbps | Reading and general use |
-| Fluido 120 | 1920 × 888 at 120 Hz | 1× | 24 Mbps | Scrolling and pointer movement |
-| 13 Pro Max Nativo, manual selection | 2778 × 1284 at 60 or 120 Hz | 1.5× suggested | 24 Mbps | Maximum pixel detail |
+| Balanced 60 | 1920 × 888 at 60 Hz | 1× | 12 Mbps | Reading and general use |
+| Smooth 120 | 1920 × 888 at 120 Hz | 1× | 24 Mbps | Scrolling and pointer movement |
+| 13 Pro Max Native, manual selection | 2778 × 1284 at 60 or 120 Hz | 1.5× suggested | 24 Mbps | Maximum pixel detail |
 
-The two presets select a virtual screen, H.264, automatic bitrate, automatic encoder selection and DMABUF. They preserve the selected input and audio modes. The native output at 1.5× provides 1852 × 856 logical pixels. **Fluido 120** keeps a similar desktop area while processing about 52% fewer pixels per frame. Use **Verticale** for portrait. Mirror mode uses the source monitor's actual dimensions.
+The two presets select a virtual screen, H.264, automatic bitrate, automatic encoder selection and DMABUF. They preserve the selected input and audio modes. The native output at 1.5× provides 1852 × 856 logical pixels. **Smooth 120** keeps a similar desktop area while processing about 52% fewer pixels per frame. Use **Portrait** for portrait. Mirror mode uses the source monitor's actual dimensions.
 
 - **Touch** maps the visible video to the output's logical rectangle, accounting for negative origins and fractional scaling. Letterbox bars are excluded.
 - **Trackpad** uses relative motion. Two fingers scroll, a two-finger tap sends a right click. The input channel is ordered and reliable.
@@ -56,7 +56,7 @@ The two presets select a virtual screen, H.264, automatic bitrate, automatic enc
 
 ## Measuring latency
 
-Enable **Overlay statistiche** or leave **Controlli** open. Expand **Diagnostica video e rete** for the breakdown. The browser samples once per second and reports numeric receiver metrics over the WebRTC DataChannel. Authenticated `GET /api/stats` includes the latest report as `receiver`. It becomes null after four seconds without a report. Unsupported browser counters may be absent.
+Enable **Stats overlay** or leave **Controls** open. Expand **Video and network diagnostics** for the breakdown. The browser samples once per second and reports numeric receiver metrics over the WebRTC DataChannel. Authenticated `GET /api/stats` includes the latest report as `receiver`. It becomes null after four seconds without a report. Unsupported browser counters may be absent.
 
 For a repeatable comparison, scroll the same page for 30 seconds in each preset. Keep orientation, Wi-Fi, audio and codec unchanged. Compare the middle of each run after startup, then try the native resolution separately.
 
@@ -118,9 +118,11 @@ Settings live in `$XDG_CONFIG_HOME/blood-cast/config.json` or `~/.config/blood-c
 | Monitor unavailable | Run `hyprctl -j monitors` inside the desktop session. Check the selected name and use mirror mode for physical displays. |
 | No ZC indicator | Check `encoder`, `vaapi_device` and `zero_copy` in stats. Confirm access to the Intel render node and support for DMABUF capture. |
 | Touch has no effect | Check the input mode, `/dev/uinput` permissions and `hyprctl devices`. |
-| Playback stalls | Try **Forza Keyframe**, then **Bilanciato 60**. Watch receiver counters during motion. |
+| Playback stalls | Try **Request keyframe**, then **Balanced 60**. Watch receiver counters during motion. |
 
 For additional native checks, run `sh tests/media.sh`. These exercise pacing arithmetic, SDP payload selection, receiver reporting and wheel events using a pipe. They do not need a GPU or a real input device.
+
+For browser checks, run the host on port 19847 and execute `node tests/languages.cjs` with Playwright and Chromium installed. Set `BC_TEST_URL` or `CHROMIUM` to override the test URL or browser path. The test mocks API requests and checks both languages, fallback behavior, storage restrictions and unsaved settings.
 
 ## License
 
