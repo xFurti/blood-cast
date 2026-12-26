@@ -1191,10 +1191,13 @@ static void *video_loop(void *arg) {
     uint8_t *local_bgra = NULL;
     size_t local_cap = 0;
     double last_send_t = 0.0;
+    struct timespec next_tick;
+    clock_gettime(CLOCK_MONOTONIC, &next_tick);
 
     while (atomic_load(&g_bc.running)) {
         if (!atomic_load(&g_bc.video_open)) {
             sleep_ms(10);
+            clock_gettime(CLOCK_MONOTONIC, &next_tick);
             continue;
         }
 
@@ -1215,15 +1218,20 @@ static void *video_loop(void *arg) {
         }
 
         int target_fps = cfg.fps > 0 ? cfg.fps : 60;
+        long step_ns = 1000000000L / (long)target_fps;
         double min_interval = 1.0 / (double)target_fps;
 
-        struct timespec wake_ts;
-        clock_gettime(CLOCK_MONOTONIC, &wake_ts);
-        long wait_ns = (long)(min_interval * 1000000000.0);
-        wake_ts.tv_nsec += wait_ns;
-        while (wake_ts.tv_nsec >= 1000000000L) {
-            wake_ts.tv_sec += 1;
-            wake_ts.tv_nsec -= 1000000000L;
+        // Advance absolute monotonic deadline so encode time (4ms) is NOT added on top of 16.67ms!
+        next_tick.tv_nsec += step_ns;
+        while (next_tick.tv_nsec >= 1000000000L) {
+            next_tick.tv_sec += 1;
+            next_tick.tv_nsec -= 1000000000L;
+        }
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        if (now_ts.tv_sec > next_tick.tv_sec ||
+            (now_ts.tv_sec == next_tick.tv_sec && now_ts.tv_nsec > next_tick.tv_nsec)) {
+            next_tick = now_ts;
         }
 
         int cur_w = 0, cur_h = 0;
@@ -1236,7 +1244,7 @@ static void *video_loop(void *arg) {
 
         pthread_mutex_lock(&cs.frame_lock);
         if (cs.latest_seq == last_encoded_seq) {
-            pthread_cond_timedwait(&cs.frame_cond, &cs.frame_lock, &wake_ts);
+            pthread_cond_timedwait(&cs.frame_cond, &cs.frame_lock, &next_tick);
         }
         cur_w = cs.latest_w;
         cur_h = cs.latest_h;
