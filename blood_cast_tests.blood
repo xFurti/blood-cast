@@ -29,8 +29,9 @@ test "sanitize_config enforces even dimensions and safe bounds" {
     assert(clean.height == 888u64);
     assert(clean.fps == 120u64);
     assert(clean.bitrate_kbps == 50000u64);
-    assert(recommended_bitrate_kbps(1920u64, 888u64, 60u64, "h264") == 15000u64);
-    assert(recommended_bitrate_kbps(1920u64, 888u64, 60u64, "hevc") == 11000u64);
+    assert(recommended_bitrate_kbps(1920u64, 888u64, 60u64, "h264") == 12000u64);
+    assert(recommended_bitrate_kbps(1920u64, 888u64, 60u64, "hevc") == 9000u64);
+    assert(recommended_bitrate_kbps(2778u64, 1284u64, 120u64, "h264") == 24000u64);
     assert(clean.scale == 3.0);
     assert(clean.position == "right");
     assert(clean.codec == "h264");

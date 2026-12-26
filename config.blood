@@ -46,19 +46,20 @@ pub fn default_config() -> StreamConfig {
     StreamConfig {}
 }
 
-/// Computes Sunshine/Moonlight-style recommended bitrate (kbps) from resolution, FPS, and codec.
+/// Computes Wi-Fi-optimized recommended bitrate (kbps) from resolution, FPS, and codec.
+/// Keeps latency razor-low by avoiding Wi-Fi UDP burst / NACK bufferbloat.
 pub fn recommended_bitrate_kbps(width: u64, height: u64, fps: u64, codec: str) -> u64 {
-    // Baseline: 1920x888 @ 60fps = 102,297,600 px/s -> 15,000 kbps H.264
+    // Baseline: 1920x888 @ 60fps = 102,297,600 px/s -> 12,000 kbps H.264
     let px_per_sec = width * height * fps;
-    let base_kbps = (px_per_sec * 15000u64) / 102297600u64;
+    let base_kbps = (px_per_sec * 12000u64) / 102297600u64;
     let adjusted = if codec == "hevc" {
         (base_kbps * 75u64) / 100u64
     } else {
         base_kbps
     };
-    // Round to nearest 1000 kbps (1 Mbps) and clamp to 4..50 Mbps
+    let max_cap = if codec == "hevc" { 18000u64 } else { 24000u64 };
     let rounded = ((adjusted + 500u64) / 1000u64) * 1000u64;
-    std.num.clamp(rounded, 4000u64, 50000u64)
+    std.num.clamp(rounded, 4000u64, max_cap)
 }
 
 pub fn sanitize_config(cfg: StreamConfig) -> StreamConfig {

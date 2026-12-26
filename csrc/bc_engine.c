@@ -957,7 +957,6 @@ static bool bc_encoder_vpp_blit_dmabuf(BcEncoder *enc, int slot, int dmabuf_fd,
     if (st == VA_STATUS_SUCCESS) st = vaRenderPicture(enc->va_dpy, enc->vpp_ctx, &buf_id, 1);
     if (st == VA_STATUS_SUCCESS) st = vaEndPicture(enc->va_dpy, enc->vpp_ctx);
     vaDestroyBuffer(enc->va_dpy, buf_id);
-    if (st == VA_STATUS_SUCCESS) st = vaSyncSurface(enc->va_dpy, dst_surf);
 
     struct dma_buf_sync sync_end = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
     (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
@@ -988,10 +987,11 @@ static bool bc_encoder_try_open(BcEncoder *enc, const char *codec_name, bool use
     enc->ctx->time_base = (AVRational){1, safe_fps};
     enc->ctx->framerate = (AVRational){safe_fps, 1};
     enc->ctx->bit_rate = (int64_t)bitrate_kbps * 1000;
-    enc->ctx->rc_max_rate = (int64_t)bitrate_kbps * 1500;
-    // Proper 1-second VBV buffer so IDR keyframes are crystal-clear (no macroblock crushing!)
-    enc->ctx->rc_buffer_size = (int)((int64_t)bitrate_kbps * 1000);
-    enc->ctx->gop_size = safe_fps * 2;
+    enc->ctx->rc_max_rate = (int64_t)bitrate_kbps * 1200;
+    // Tight 250ms VBV buffer: prevents huge Wi-Fi UDP bursts that inflate Safari's jitter buffer
+    enc->ctx->rc_buffer_size = (int)((int64_t)bitrate_kbps * 250);
+    if (enc->ctx->rc_buffer_size < 250000) enc->ctx->rc_buffer_size = 250000;
+    enc->ctx->gop_size = safe_fps;
     enc->ctx->max_b_frames = 0; // Zero B-frames = zero reorder latency!
     enc->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     enc->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
@@ -1723,7 +1723,7 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
         rtcSetH264Packetizer(vtr, &vp);
     }
     rtcChainRtcpSrReporter(vtr);
-    rtcChainRtcpNackResponder(vtr, 512);
+    rtcChainRtcpNackResponder(vtr, 64); // Small LAN NACK window: fast recovery without replaying stale laggy frames
     rtcChainPliHandler(vtr, on_pli);
     rtcSetOpenCallback(vtr, on_video_open);
 
