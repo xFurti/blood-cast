@@ -1331,6 +1331,10 @@ static void *video_loop(void *arg) {
         }
 
         bool need_kf = atomic_exchange(&g_bc.force_keyframe, false);
+        // Send burst of IDR keyframes in the first second so iOS Safari VideoToolbox locks instantly!
+        if (enc.pts == 0 || enc.pts == 15 || enc.pts == 45) {
+            need_kf = true;
+        }
         if (!swapped_new && !need_kf) {
             if (d_fd >= 0) close(d_fd);
             idle_ticks++;
@@ -1772,7 +1776,8 @@ int32_t bc_webrtc_offer(const char *offer_sdp, uint8_t *out_buf, size_t out_cap)
     memcpy(out_buf, g_bc.local_sdp, len);
     pthread_mutex_unlock(&g_bc.sdp_lock);
 
-    // Start capture & encode threads
+    // Start capture & encode threads (clear any pending config_dirty so capture doesn't double-restart!)
+    atomic_store(&g_bc.config_dirty, false);
     g_bc.stream_start_t = now_sec();
     g_bc.stats_window_start = g_bc.stream_start_t;
     g_bc.stats_window_frames = 0;
